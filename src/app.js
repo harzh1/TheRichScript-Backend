@@ -18,6 +18,15 @@ import notificationRoutes from './routes/notification.routes.js';
 
 const app = express();
 
+// Keep one stable Express request listener even on instrumented Azure hosts.
+app.use((req, res, next) => {
+    const status = app.locals.startupStatus;
+    if (!status) return next();
+    const live = req.path === '/' || req.path === '/api/health';
+    res.set({ 'Cache-Control': 'no-store', 'Retry-After': '5' });
+    res.status(live ? 200 : 503).json({ status });
+});
+
 app.use(cors({
     origin: [
         'http://localhost:5173',
