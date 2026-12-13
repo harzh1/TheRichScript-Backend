@@ -1,3 +1,4 @@
+import { positive, nonnegative, rate } from './money.js';
 import { z } from 'zod';
 
 const imageUrlsSchema = z.preprocess(
@@ -11,13 +12,13 @@ const imageUrlsSchema = z.preprocess(
 export const createGoalSchema = z.object({
   body: z.object({
     name: z.string().min(1, 'Goal name is required'),
-    targetAmount: z.coerce.number().positive('Target amount must be greater than 0'),
+    targetAmount: positive,
     expectedDate: z.string().min(1, 'Expected date is required'),
-    initialDeposit: z.coerce.number().nonnegative().optional().nullable(),
+    initialDeposit: nonnegative.optional().nullable(),
     assetId: z.string().uuid('Invalid Asset ID').optional().nullable(),
     isPinned: z.preprocess(val => val === 'true' || val === true, z.boolean()).optional(),
-    recurringAmount: z.coerce.number().nonnegative().optional().nullable(),
-    recurringFrequency: z.string().optional().nullable(),
+    recurringAmount: nonnegative.optional().nullable(),
+    recurringFrequency: z.enum(['DAILY','WEEKLY','MONTHLY','YEARLY']).optional().nullable(),
     currency: z.string().length(3, 'Currency must be a 3-letter ISO code').toUpperCase().optional(),
     sourceAssetId: z.string().uuid('Invalid Asset ID').optional().nullable(),
     targetAssetId: z.string().uuid('Invalid Target Asset ID').optional().nullable(),
@@ -31,12 +32,12 @@ export const updateGoalSchema = z.object({
   }),
   body: z.object({
     name: z.string().min(1).optional(),
-    targetAmount: z.coerce.number().positive('Target amount must be greater than 0').optional(),
+    targetAmount: positive.optional(),
     currency: z.string().length(3, 'Currency must be a 3-letter ISO code').toUpperCase().optional(),
     expectedDate: z.string().optional(),
     isPinned: z.preprocess(val => val === 'true' || val === true, z.boolean()).optional(),
-    recurringAmount: z.coerce.number().nonnegative().optional().nullable(),
-    recurringFrequency: z.string().optional().nullable(),
+    recurringAmount: nonnegative.optional().nullable(),
+    recurringFrequency: z.enum(['DAILY','WEEKLY','MONTHLY','YEARLY']).optional().nullable(),
     sourceAssetId: z.string().uuid('Invalid Asset ID').optional().nullable(),
     targetAssetId: z.string().uuid('Invalid Target Asset ID').optional().nullable(),
     imageUrls: imageUrlsSchema
@@ -48,10 +49,10 @@ export const fundGoalSchema = z.object({
     id: z.string().uuid('Invalid Goal ID')
   }),
   body: z.object({
-    amount: z.coerce.number().positive('Amount must be greater than 0'),
+    amount: positive,
     assetId: z.string().uuid('Invalid Asset ID'),
-    destinationAmount: z.coerce.number().positive().optional(),
-    exchangeRate: z.coerce.number().positive().optional()
+    destinationAmount: positive.optional(),
+    exchangeRate: rate.optional()
   })
 });
 

@@ -1,5 +1,5 @@
 import prisma from '../config/db.js';
-import { convertAmount } from '../services/fx.service.js';
+import { account, adjust, endpoint, post, requireValid } from '../services/accounting.service.js';
 
 /**
  * Helper: Resolves an asset type name to its UserAssetType id,
@@ -22,7 +22,7 @@ const resolveAssetTypeId = async (tx, userId, typeName) => {
 export const getAssets = async (req, res) => {
     try {
         const assets = await prisma.asset.findMany({
-            where: { userId: req.user.userId },
+            where: { userId: req.user.userId, deletedAt: null },
             include: { assetType: true }
         });
 
@@ -39,105 +39,47 @@ export const getAssets = async (req, res) => {
     }
 };
 
-export const createAsset = async (req, res) => {
-    try {
-        const { name, type, value, quantity, currency } = req.body;
-        
-        const asset = await prisma.$transaction(async (tx) => {
-            const typeId = await resolveAssetTypeId(tx, req.user.userId, type);
 
-            let assetCurrency = currency ? currency.trim().toUpperCase() : null;
-            if (!assetCurrency) {
-                const user = await tx.user.findUnique({
-                    where: { id: req.user.userId },
-                    select: { currency: true }
-                });
-                assetCurrency = user?.currency || 'INR';
-            }
+async function showAsset(tx, id) {
+    const asset = await tx.asset.findUnique({ where: { id }, include: { assetType: true } });
+    return { ...asset, type: asset.assetType.name };
+}
 
-            return tx.asset.create({
-                data: {
-                    userId: req.user.userId,
-                    name,
-                    typeId,
-                    value: parseFloat(value) || 0,
-                    quantity: quantity ? parseFloat(quantity) : null,
-                    currency: assetCurrency
-                },
-                include: { assetType: true }
-            });
-        });
+export const createAsset = endpoint(async (ctx, { body }) => {
+    const { tx, userId } = ctx;
+    const currency = body.currency || ctx.currency;
+    requireValid(await ctx.tx.currency.findUnique({ where: { code: currency } }), 'Unsupported currency');
+    const typeId = await resolveAssetTypeId(tx, userId, body.type);
+    const asset = await tx.asset.create({ data: {
+        userId, name: body.name, typeId, currency, quantity: body.quantity, value: 0
+    } });
+    await adjust(ctx, asset, body.value, 'OPENING');
+    return showAsset(tx, asset.id);
+}, 201);
 
-        res.status(201).json({
-            success: true,
-            data: { ...asset, type: asset.assetType.name, typeId: asset.typeId }
-        });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
+export const updateAsset = endpoint(async (ctx, { params, body }) => {
+    const asset = await account(ctx, params.id);
+    requireValid(!body.currency || body.currency === asset.currency, 'Asset currency is fixed', 409);
+    const typeId = body.type ? await resolveAssetTypeId(ctx.tx, ctx.userId, body.type) : undefined;
+    await ctx.tx.asset.update({ where: { id: asset.id }, data: { name: body.name, quantity: body.quantity, typeId } });
+    if (body.value !== undefined) await adjust(ctx, asset, body.value);
+    return showAsset(ctx.tx, asset.id);
+});
 
-export const updateAsset = async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { name, value, quantity, type, currency } = req.body;
-
-        const result = await prisma.$transaction(async (tx) => {
-            const updateData = {};
-
-            if (name) updateData.name = name;
-            if (value !== undefined) updateData.value = parseFloat(value);
-            if (quantity !== undefined) updateData.quantity = quantity ? parseFloat(quantity) : null;
-            if (currency) updateData.currency = currency.trim().toUpperCase();
-            if (type) {
-                updateData.typeId = await resolveAssetTypeId(tx, req.user.userId, type);
-            }
-
-            const asset = await tx.asset.updateMany({
-                where: { id, userId: req.user.userId },
-                data: updateData
-            });
-
-            if (asset.count === 0) {
-                throw new Error('Asset not found or already deleted');
-            }
-
-            return tx.asset.findUnique({
-                where: { id },
-                include: { assetType: true }
-            });
-        });
-
-        res.status(200).json({
-            success: true,
-            data: { ...result, type: result.assetType.name, typeId: result.typeId }
-        });
-    } catch (error) {
-        if (error.message === 'Asset not found or already deleted') {
-            return res.status(404).json({ success: false, error: error.message });
-        }
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
-
-export const deleteAsset = async (req, res) => {
-    try {
-        const { id } = req.params;
-        
-        const deleted = await prisma.asset.deleteMany({
-            where: { id, userId: req.user.userId }
-        });
-
-        if (deleted.count === 0) {
-            return res.status(404).json({ success: false, error: 'Asset not found or already deleted' });
-        }
-
-        res.status(200).json({ success: true, message: 'Asset deleted successfully' });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
-
+export const deleteAsset = endpoint(async (ctx, { params }) => {
+    const asset = await account(ctx, params.id);
+    requireValid(asset.value.isZero(), 'Transfer or adjust the remaining balance before archiving', 409);
+    const id = asset.id;
+    const refs = await Promise.all([
+        ctx.tx.goal.count({ where: { deletedAt: null, OR: [{ sourceAssetId: id }, { targetAssetId: id }] } }),
+        ctx.tx.plannedExpense.count({ where: { OR: [{ assetId: id }, { targetAssetId: id }] } }),
+        ctx.tx.debt.count({ where: { assetId: id, status: 'ACTIVE' } })
+    ]);
+    requireValid(!refs.some(Boolean), 'Asset is in use', 409);
+    await ctx.tx.incomeSource.updateMany({ where: { defaultAssetId: id }, data: { defaultAssetId: null } });
+    await ctx.tx.asset.update({ where: { id }, data: { deletedAt: new Date() } });
+    return { id };
+});
 export const getAssetTypes = async (req, res) => {
     try {
         const types = await prisma.userAssetType.findMany({
@@ -150,97 +92,7 @@ export const getAssetTypes = async (req, res) => {
     }
 };
 
-export const transferAsset = async (req, res) => {
-    try {
-        const { fromAssetId, toAssetId, amount, destinationAmount, exchangeRate, date, description, category } = req.body;
-        const transferAmount = parseFloat(amount);
-
-        if (fromAssetId === toAssetId) {
-            return res.status(400).json({ success: false, error: 'Source and destination assets must be different' });
-        }
-
-        const result = await prisma.$transaction(async (tx) => {
-            const fromAsset = await tx.asset.findUnique({ where: { id: fromAssetId, userId: req.user.userId } });
-            const toAsset = await tx.asset.findUnique({ where: { id: toAssetId, userId: req.user.userId } });
-
-            if (!fromAsset || !toAsset) {
-                throw new Error('One or both assets not found');
-            }
-
-            if (parseFloat(fromAsset.value) < transferAmount) {
-                throw new Error('Insufficient funds in source asset');
-            }
-
-            // Calculate destination amount and conversion rate
-            let finalDestAmount = transferAmount;
-            let finalRate = 1.0;
-
-            if (fromAsset.currency !== toAsset.currency) {
-                if (destinationAmount !== undefined && destinationAmount !== null) {
-                    finalDestAmount = parseFloat(destinationAmount);
-                    finalRate = exchangeRate ? parseFloat(exchangeRate) : parseFloat((finalDestAmount / transferAmount).toFixed(6));
-                } else if (exchangeRate !== undefined && exchangeRate !== null) {
-                    finalRate = parseFloat(exchangeRate);
-                    finalDestAmount = parseFloat((transferAmount * finalRate).toFixed(4));
-                } else {
-                    const conv = await convertAmount(transferAmount, fromAsset.currency, toAsset.currency);
-                    finalDestAmount = conv.convertedAmount;
-                    finalRate = conv.exchangeRate;
-                }
-            }
-
-            // Update source asset balance in its native currency
-            await tx.asset.update({
-                where: { id: fromAssetId },
-                data: { value: parseFloat(fromAsset.value) - transferAmount }
-            });
-
-            // Update destination asset balance in its native currency
-            await tx.asset.update({
-                where: { id: toAssetId },
-                data: { value: parseFloat(toAsset.value) + finalDestAmount }
-            });
-
-            // Calculate normalized baseAmount in user's reporting currency for analytics
-            const user = await tx.user.findUnique({
-                where: { id: req.user.userId },
-                select: { currency: true }
-            });
-            const userCurrency = user?.currency || 'INR';
-            let baseAmount = transferAmount;
-            if (fromAsset.currency !== userCurrency) {
-                const userConv = await convertAmount(transferAmount, fromAsset.currency, userCurrency);
-                baseAmount = userConv.convertedAmount;
-            }
-
-            const transferDate = date ? new Date(date) : new Date();
-            const transferDesc = description || `Transfer to ${toAsset.name}`;
-
-            // Create ledger transfer transaction
-            const transaction = await tx.transaction.create({
-                data: {
-                    userId: req.user.userId,
-                    assetId: fromAssetId,
-                    toAssetId: toAssetId,
-                    type: 'TRANSFER',
-                    amount: transferAmount,
-                    currency: fromAsset.currency,
-                    exchangeRate: finalRate,
-                    targetAmount: finalDestAmount,
-                    baseAmount,
-                    description: transferDesc,
-                    date: transferDate
-                }
-            });
-
-            return transaction;
-        });
-
-        res.status(200).json({ success: true, data: result });
-    } catch (error) {
-        if (error.message === 'One or both assets not found' || error.message === 'Insufficient funds in source asset') {
-            return res.status(400).json({ success: false, error: error.message });
-        }
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
+export const transferAsset = endpoint((ctx, { body }) => post(ctx, {
+    ...body, assetId: body.fromAssetId, type: 'TRANSFER', targetAmount: body.destinationAmount,
+    description: body.description || 'Asset transfer'
+}));

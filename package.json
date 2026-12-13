@@ -8,7 +8,9 @@
     "start": "node node_modules/prisma/build/index.js generate && node src/server.js",
     "build": "npx prisma generate",
     "postinstall": "npx prisma generate",
-    "test": "echo \"No test specified\" && exit 0",
+    "test": "node --test test/*.test.js",
+    "migrate": "prisma migrate deploy",
+    "reconcile": "node src/scripts/reconcile.js",
     "cron": "node src/scripts/run-cron.js"
   },
   "keywords": [],

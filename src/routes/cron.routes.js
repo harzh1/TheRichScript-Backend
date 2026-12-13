@@ -4,9 +4,9 @@ import { protect } from '../middlewares/auth.middleware.js';
 
 const router = express.Router();
 
-router.all('/run', async (req, res) => {
+router.post('/run', async (req, res) => {
     try {
-        const secret = req.headers['x-cron-secret'] || req.query.secret;
+        const secret = req.headers['x-cron-secret'];
         
         if (!secret || secret !== process.env.CRON_SECRET) {
             console.warn('[CRON] Unauthorized cron attempt');
@@ -27,7 +27,7 @@ router.all('/run', async (req, res) => {
 router.post('/trigger', protect, async (req, res) => {
     try {
         console.log(`[CRON] Manual Trigger Initiated by User ${req.user.userId}`);
-        await runAllCronJobs();
+        await runAllCronJobs(req.user.userId);
         return res.json({ success: true, message: 'Cron jobs executed successfully.' });
     } catch (error) {
         console.error('[CRON] Manual Execution Error:', error);

@@ -5,6 +5,10 @@ import { sanitizeUser } from './auth.controller.js';
 export const updateSettings = async (req, res) => {
     try {
         const { firstName, lastName, country, currency } = req.body;
+        if (currency && await prisma.transaction.findFirst({
+            where: { userId: req.user.userId, reportingCurrency: { not: currency.trim().toUpperCase() } },
+            select: { id: true }
+        })) return res.status(409).json({ success: false, error: 'Reporting currency is fixed after posting' });
         
         const updateData = {};
         if (firstName) updateData.firstName = firstName;
@@ -45,6 +49,9 @@ export const resetUserData = async (req, res) => {
         }
 
         const userId = req.user.userId;
+        if (await prisma.journal.findFirst({ where: { userId }, select: { id: true } })) {
+            return res.status(409).json({ success: false, error: 'Posted financial history requires a reviewed data removal.' });
+        }
 
         await prisma.$transaction([
             prisma.notification.deleteMany({ where: { userId } }),

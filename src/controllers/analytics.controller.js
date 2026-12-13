@@ -14,7 +14,7 @@ export const getAnalyticsSummary = async (req, res) => {
 
         // 1. Total Portfolio Value (Assets converted to user's reporting currency at spot rate)
         const assets = await prisma.asset.findMany({
-            where: { userId },
+            where: { deletedAt: null, userId },
             select: { value: true, currency: true }
         });
 
@@ -33,7 +33,7 @@ export const getAnalyticsSummary = async (req, res) => {
         // 2. Total Income and Expenses (Aggregated on normalized baseAmount)
         const txAggregate = await prisma.transaction.groupBy({
             by: ['type'],
-            where: { userId },
+            where: { deletedAt: null, linkedDebtId: null, userId },
             _sum: { baseAmount: true }
         });
 
@@ -75,19 +75,19 @@ export const getAnalyticsSummary = async (req, res) => {
         // Group by categoryId, then resolve names (aggregating on baseAmount)
         const allTimeExpenses = await prisma.transaction.groupBy({
             by: ['categoryId'],
-            where: { userId, type: 'EXPENSE' },
+            where: { deletedAt: null, linkedDebtId: null, userId, type: 'EXPENSE' },
             _sum: { baseAmount: true }
         });
 
         const yearlyExpenses = await prisma.transaction.groupBy({
             by: ['categoryId'],
-            where: { userId, type: 'EXPENSE', date: { gte: startOfYear } },
+            where: { deletedAt: null, linkedDebtId: null, userId, type: 'EXPENSE', date: { gte: startOfYear } },
             _sum: { baseAmount: true }
         });
 
         const monthlyExpenses = await prisma.transaction.groupBy({
             by: ['categoryId'],
-            where: { userId, type: 'EXPENSE', date: { gte: startOfMonth, lte: endOfMonth } },
+            where: { deletedAt: null, linkedDebtId: null, userId, type: 'EXPENSE', date: { gte: startOfMonth, lte: endOfMonth } },
             _sum: { baseAmount: true }
         });
 
@@ -136,7 +136,7 @@ export const getAnalyticsSummary = async (req, res) => {
 
         const currentMonthAgg = await prisma.transaction.groupBy({
             by: ['type'],
-            where: { userId, date: { gte: startOfMonth, lte: endOfMonth } },
+            where: { deletedAt: null, linkedDebtId: null, userId, date: { gte: startOfMonth, lte: endOfMonth } },
             _sum: { baseAmount: true }
         });
 
@@ -154,7 +154,7 @@ export const getAnalyticsSummary = async (req, res) => {
         
         const sixMonthsTx = await prisma.transaction.findMany({
             where: {
-                userId,
+                userId, deletedAt: null, linkedDebtId: null,
                 date: { gte: sixMonthsAgo }
             },
             select: { type: true, baseAmount: true, date: true }
@@ -195,7 +195,7 @@ export const getAnalyticsSummary = async (req, res) => {
         // 5. Daily Spending for the Selected Month (using baseAmount)
         const monthTx = await prisma.transaction.findMany({
             where: {
-                userId,
+                userId, deletedAt: null, linkedDebtId: null,
                 type: 'EXPENSE',
                 date: { gte: startOfMonth, lte: endOfMonth }
             },

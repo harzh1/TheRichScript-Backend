@@ -9,9 +9,11 @@ datasource db {
   directUrl = env("DIRECT_URL")
 }
 
-// ─── User ────────────────────────────────────────────────────────────────────
+// â”€â”€â”€ User â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 model User {
+  currencyInfo    Currency  @relation("UserCurrency", fields: [currency], references: [code], onDelete: Restrict, onUpdate: Restrict)
+  countryInfo     Country   @relation(fields: [country], references: [code], onDelete: Restrict, onUpdate: Restrict)
   id              String    @id @default(uuid())
   firstName       String
   lastName        String?
@@ -39,10 +41,12 @@ model User {
   refreshTokens   RefreshToken[]
   contacts        Contact[]
   notifications   Notification[]
+  journals        Journal[]
+  operations      FinancialOperation[]
   auditLogs       AuditLog[]
 }
 
-// ─── Normalized Lookup Tables ────────────────────────────────────────────────
+// â”€â”€â”€ Normalized Lookup Tables â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 model UserCategory {
   id           String   @id @default(uuid())
@@ -52,17 +56,18 @@ model UserCategory {
   monthlyLimit Decimal? @db.Decimal(19, 4)
   yearlyLimit  Decimal? @db.Decimal(19, 4)
   createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  updatedAt    DateTime @default(now()) @updatedAt
 
   transactions    Transaction[]
   plannedExpenses PlannedExpense[]
 
   @@unique([userId, name])
+  @@unique([userId, id])
   @@index([userId])
 }
 
 model UserAssetType {
-  id        String   @id @default(uuid())
+  id        String   @id @default(dbgenerated("gen_random_uuid()"))
   userId    String
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   name      String
@@ -71,26 +76,29 @@ model UserAssetType {
   assets Asset[]
 
   @@unique([userId, name])
+  @@unique([userId, id])
   @@index([userId])
 }
 
-// ─── Core Financial Tables ───────────────────────────────────────────────────
+// â”€â”€â”€ Core Financial Tables â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 model Asset {
-  id        String    @id @default(uuid())
-  userId    String
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  name      String
-  typeId    String
-  assetType UserAssetType @relation(fields: [typeId], references: [id])
-  value     Decimal   @db.Decimal(19, 4)
-  quantity  Decimal?  @db.Decimal(19, 4)
-  currency  String    @default("INR") @db.VarChar(3)
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
-  deletedAt DateTime?
+  currencyInfo Currency      @relation("AssetCurrency", fields: [currency], references: [code], onDelete: Restrict, onUpdate: Restrict)
+  id           String        @id @default(uuid())
+  userId       String
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name         String
+  typeId       String
+  assetType    UserAssetType @relation(fields: [userId, typeId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
+  value        Decimal       @db.Decimal(19, 4)
+  quantity     Decimal?      @db.Decimal(19, 4)
+  currency     String        @default("INR") @db.VarChar(3)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  deletedAt    DateTime?
 
   transactions          Transaction[]
+  entries               LedgerEntry[]
   transactionsTarget    Transaction[]    @relation("TransactionTargetAsset")
   plannedExpensesSource PlannedExpense[] @relation("SourceAsset")
   plannedExpensesTarget PlannedExpense[] @relation("TargetAsset")
@@ -99,6 +107,8 @@ model Asset {
   goalsTarget           Goal[]           @relation("GoalTargetAsset")
   incomeSourcesDefault  IncomeSource[]   @relation("IncomeSourceDefaultAsset")
 
+  @@unique([userId, id, currency])
+  @@unique([userId, id])
   @@index([userId])
   @@index([typeId])
 }
@@ -118,7 +128,7 @@ model IncomeSource {
   expectedAmount Decimal?           @db.Decimal(19, 4)
   frequency      Frequency?
   defaultAssetId String?
-  defaultAsset   Asset?             @relation("IncomeSourceDefaultAsset", fields: [defaultAssetId], references: [id], onDelete: SetNull)
+  defaultAsset   Asset?             @relation("IncomeSourceDefaultAsset", fields: [userId, defaultAssetId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
   description    String?
   iconUrl        String?
   isActive       Boolean            @default(true)
@@ -128,6 +138,7 @@ model IncomeSource {
   transactions Transaction[]
 
   @@unique([userId, name])
+  @@unique([userId, id])
   @@index([userId])
 }
 
@@ -144,33 +155,41 @@ enum DebtAction {
 }
 
 model Transaction {
-  id               String          @id @default(uuid())
-  userId           String
-  user             User            @relation(fields: [userId], references: [id], onDelete: Cascade)
-  assetId          String
-  asset            Asset           @relation(fields: [assetId], references: [id], onDelete: Cascade)
-  toAssetId        String?
-  toAsset          Asset?          @relation(fields: [toAssetId], references: [id], onDelete: Cascade, name: "TransactionTargetAsset")
-  type             TransactionType
-  amount           Decimal         @db.Decimal(19, 4)
-  currency         String          @default("INR") @db.VarChar(3)
-  exchangeRate     Decimal         @default(1.000000) @db.Decimal(19, 6)
-  targetAmount     Decimal?        @db.Decimal(19, 4)
-  baseAmount       Decimal         @default(0) @db.Decimal(19, 4)
-  categoryId       String?
-  category         UserCategory?   @relation(fields: [categoryId], references: [id])
-  incomeSourceId   String?
-  incomeSource     IncomeSource?   @relation(fields: [incomeSourceId], references: [id], onDelete: SetNull)
-  description      String?
-  date             DateTime
-  receiptImageUrl  String?
-  linkedDebtId     String?
-  linkedDebt       Debt?           @relation(fields: [linkedDebtId], references: [id], onDelete: SetNull)
-  linkedDebtAction DebtAction?
-  createdAt        DateTime        @default(now())
-  updatedAt        DateTime        @updatedAt
-  deletedAt        DateTime?
+  currencyInfo       Currency            @relation("TransactionCurrency", fields: [currency], references: [code], onDelete: Restrict, onUpdate: Restrict)
+  reportingInfo      Currency?           @relation("ReportingCurrency", fields: [reportingCurrency], references: [code], onDelete: Restrict, onUpdate: Restrict)
+  journals           Journal[]
+  reportingCurrency  String?             @db.VarChar(3)
+  goalId             String?
+  goal               Goal?               @relation(fields: [userId, goalId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
+  scheduleOccurrence ScheduleOccurrence?
+  id                 String              @id @default(uuid())
+  userId             String
+  user               User                @relation(fields: [userId], references: [id], onDelete: Restrict)
+  assetId            String
+  asset              Asset               @relation(fields: [userId, assetId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
+  toAssetId          String?
+  toAsset            Asset?              @relation(fields: [userId, toAssetId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction, name: "TransactionTargetAsset")
+  type               TransactionType
+  amount             Decimal             @db.Decimal(19, 4)
+  currency           String              @default("INR") @db.VarChar(3)
+  exchangeRate       Decimal             @default(1.000000) @db.Decimal(19, 6)
+  targetAmount       Decimal?            @db.Decimal(19, 4)
+  baseAmount         Decimal             @default(0) @db.Decimal(19, 4)
+  categoryId         String?
+  category           UserCategory?       @relation(fields: [userId, categoryId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
+  incomeSourceId     String?
+  incomeSource       IncomeSource?       @relation(fields: [userId, incomeSourceId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
+  description        String?
+  date               DateTime
+  receiptImageUrl    String?
+  linkedDebtId       String?
+  linkedDebt         Debt?               @relation(fields: [userId, linkedDebtId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
+  linkedDebtAction   DebtAction?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @default(now()) @updatedAt
+  deletedAt          DateTime?
 
+  @@unique([userId, id])
   @@index([userId])
   @@index([assetId])
   @@index([categoryId])
@@ -178,7 +197,7 @@ model Transaction {
   @@index([date])
 }
 
-// ─── Planning & Goals ────────────────────────────────────────────────────────
+// â”€â”€â”€ Planning & Goals â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 enum PlannedExpenseType {
   MANUAL
@@ -193,16 +212,17 @@ enum Frequency {
 }
 
 model PlannedExpense {
+  currencyInfo  Currency           @relation("PlannedExpenseCurrency", fields: [currency], references: [code], onDelete: Restrict, onUpdate: Restrict)
   id            String             @id @default(uuid())
   userId        String
   user          User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   assetId       String
-  asset         Asset              @relation(name: "SourceAsset", fields: [assetId], references: [id], onDelete: Cascade)
+  asset         Asset              @relation(name: "SourceAsset", fields: [userId, assetId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
   targetAssetId String?
-  targetAsset   Asset?             @relation(name: "TargetAsset", fields: [targetAssetId], references: [id], onDelete: SetNull)
+  targetAsset   Asset?             @relation(name: "TargetAsset", fields: [userId, targetAssetId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
   name          String
   categoryId    String
-  category      UserCategory       @relation(fields: [categoryId], references: [id])
+  category      UserCategory       @relation(fields: [userId, categoryId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
   amount        Decimal            @db.Decimal(19, 4)
   currency      String             @default("INR") @db.VarChar(3)
   type          PlannedExpenseType
@@ -211,38 +231,43 @@ model PlannedExpense {
   nextDueDate   DateTime?
   lastFundedAt  DateTime?
   createdAt     DateTime           @default(now())
-  updatedAt     DateTime           @updatedAt
+  updatedAt     DateTime           @default(now()) @updatedAt
 
   @@index([userId])
   @@index([userId, nextDueDate])
+  @@index([type, nextDueDate])
 }
 
 model Goal {
-  id                 String     @id @default(uuid())
+  currencyInfo       Currency      @relation("GoalCurrency", fields: [currency], references: [code], onDelete: Restrict, onUpdate: Restrict)
+  id                 String        @id @default(uuid())
   userId             String
-  user               User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user               User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   name               String
-  targetAmount       Decimal    @db.Decimal(19, 4)
-  currentAmount      Decimal    @default(0) @db.Decimal(19, 4)
-  currency           String     @default("INR") @db.VarChar(3)
+  targetAmount       Decimal       @db.Decimal(19, 4)
+  currentAmount      Decimal       @default(0) @db.Decimal(19, 4)
+  currency           String        @default("INR") @db.VarChar(3)
   expectedDate       DateTime
-  isPinned           Boolean    @default(false)
-  recurringAmount    Decimal?   @db.Decimal(19, 4)
+  deletedAt          DateTime?
+  isPinned           Boolean       @default(false)
+  recurringAmount    Decimal?      @db.Decimal(19, 4)
   recurringFrequency Frequency?
   sourceAssetId      String?
-  sourceAsset        Asset?     @relation(name: "GoalSourceAsset", fields: [sourceAssetId], references: [id])
+  sourceAsset        Asset?        @relation(name: "GoalSourceAsset", fields: [userId, sourceAssetId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
   targetAssetId      String?
-  targetAsset        Asset?     @relation(name: "GoalTargetAsset", fields: [targetAssetId], references: [id], onDelete: SetNull)
-  imageUrls          String[]
+  targetAsset        Asset?        @relation(name: "GoalTargetAsset", fields: [userId, targetAssetId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
+  imageUrls          String[]      @default([])
+  transactions       Transaction[]
   lastFundedAt       DateTime?
-  createdAt          DateTime   @default(now())
-  updatedAt          DateTime   @updatedAt
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @default(now()) @updatedAt
 
+  @@unique([userId, id])
   @@index([userId])
   @@index([userId, isPinned])
 }
 
-// ─── Debts ───────────────────────────────────────────────────────────────────
+// â”€â”€â”€ Debts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 enum DebtType {
   LENT
@@ -256,15 +281,16 @@ enum DebtStatus {
 }
 
 model Debt {
+  currencyInfo  Currency   @relation("DebtCurrency", fields: [currency], references: [code], onDelete: Restrict, onUpdate: Restrict)
   id            String     @id @default(uuid())
   userId        String
   user          User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   assetId       String
-  asset         Asset      @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  asset         Asset      @relation(fields: [userId, assetId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
   type          DebtType
   personName    String
   contactId     String?
-  contact       Contact?   @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  contact       Contact?   @relation(fields: [userId, contactId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
   amount        Decimal    @db.Decimal(19, 4)
   settledAmount Decimal    @default(0) @db.Decimal(19, 4)
   currency      String     @default("INR") @db.VarChar(3)
@@ -272,16 +298,17 @@ model Debt {
   notes         String?
   status        DebtStatus @default(ACTIVE)
   createdAt     DateTime   @default(now())
-  updatedAt     DateTime   @updatedAt
+  updatedAt     DateTime   @default(now()) @updatedAt
   deletedAt     DateTime?
 
   transactions Transaction[]
 
+  @@unique([userId, id])
   @@index([userId])
   @@index([userId, status])
 }
 
-// ─── Contacts ────────────────────────────────────────────────────────────────
+// â”€â”€â”€ Contacts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 model Contact {
   id        String   @id @default(uuid())
@@ -292,15 +319,16 @@ model Contact {
   email     String?
   notes     String?
   createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  updatedAt DateTime @default(now()) @updatedAt
 
   debts Debt[]
 
   @@unique([userId, name])
+  @@unique([userId, id])
   @@index([userId])
 }
 
-// ─── Notifications ───────────────────────────────────────────────────────────
+// â”€â”€â”€ Notifications â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 enum NotificationType {
   DEBT_DUE
@@ -325,7 +353,7 @@ model Notification {
   @@index([userId, createdAt])
 }
 
-// ─── Audit Log ───────────────────────────────────────────────────────────────
+// â”€â”€â”€ Audit Log â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 enum AuditAction {
   CREATE
@@ -355,7 +383,7 @@ model AuditLog {
   @@index([entityType, entityId])
 }
 
-// ─── Auth ────────────────────────────────────────────────────────────────────
+// â”€â”€â”€ Auth â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 model RefreshToken {
   id        String   @id @default(uuid())
@@ -369,4 +397,109 @@ model RefreshToken {
 
   @@index([userId])
   @@index([token])
+}
+
+model Journal {
+  lineCount     Int           @default(2)
+  snapshot      Json?
+  id            String        @id @default(uuid())
+  userId        String
+  user          User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  transactionId String?
+  transaction   Transaction?  @relation(fields: [userId, transactionId], references: [userId, id], onDelete: Restrict)
+  kind          String
+  reversalOfId  String?       @unique
+  reversalOf    Journal?      @relation("Reversal", fields: [userId, reversalOfId], references: [userId, id], onDelete: NoAction, onUpdate: NoAction)
+  reversal      Journal?      @relation("Reversal")
+  entries       LedgerEntry[]
+  createdAt     DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@unique([userId, id])
+  @@unique([userId, reversalOfId])
+  @@index([userId, transactionId])
+}
+
+model LedgerEntry {
+  currencyInfo Currency @relation("LedgerEntryCurrency", fields: [currency], references: [code], onDelete: Restrict, onUpdate: Restrict)
+  journalId    String
+  line         Int
+  userId       String
+  journal      Journal  @relation(fields: [userId, journalId], references: [userId, id], onDelete: Restrict)
+  account      String
+  assetId      String?
+  asset        Asset?   @relation(fields: [userId, assetId, currency], references: [userId, id, currency], onDelete: Restrict)
+  currency     String   @db.VarChar(3)
+  amount       Decimal  @db.Decimal(19, 4)
+
+  @@id([journalId, line])
+  @@index([userId, assetId])
+}
+
+model FinancialOperation {
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  key         String
+  fingerprint String
+  result      Json
+  createdAt   DateTime @default(now())
+
+  @@id([userId, key])
+}
+
+model ScheduleOccurrence {
+  userId        String
+  kind          String
+  scheduleId    String
+  dueAt         DateTime    @db.Timestamptz(3)
+  transactionId String      @unique
+  transaction   Transaction @relation(fields: [userId, transactionId], references: [userId, id], onDelete: Restrict)
+
+  @@id([userId, kind, scheduleId, dueAt])
+  @@unique([userId, transactionId])
+}
+
+model OutboxEvent {
+  id          String    @id @default(uuid())
+  eventKey    String    @unique
+  payload     Json
+  attempts    Int       @default(0)
+  availableAt DateTime  @default(now())
+  deliveredAt DateTime?
+
+  @@index([deliveredAt, availableAt])
+}
+
+model Currency {
+  code         String            @id @db.VarChar(3)
+  label        String
+  symbol       String
+  decimals     Int
+  countries    CountryCurrency[]
+  defaults     Country[]
+  users        User[]            @relation("UserCurrency")
+  assets       Asset[]           @relation("AssetCurrency")
+  transactions Transaction[]     @relation("TransactionCurrency")
+  reporting    Transaction[]     @relation("ReportingCurrency")
+  plans        PlannedExpense[]  @relation("PlannedExpenseCurrency")
+  goals        Goal[]            @relation("GoalCurrency")
+  debts        Debt[]            @relation("DebtCurrency")
+  entries      LedgerEntry[]     @relation("LedgerEntryCurrency")
+}
+
+model Country {
+  code                String            @id @db.VarChar(2)
+  name                String
+  defaultCurrencyCode String            @db.VarChar(3)
+  defaultCurrency     Currency          @relation(fields: [defaultCurrencyCode], references: [code], onDelete: Restrict, onUpdate: Restrict)
+  currencies          CountryCurrency[]
+  users               User[]
+}
+
+model CountryCurrency {
+  countryCode  String   @db.VarChar(2)
+  currencyCode String   @db.VarChar(3)
+  country      Country  @relation(fields: [countryCode], references: [code], onDelete: Cascade)
+  currency     Currency @relation(fields: [currencyCode], references: [code], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([countryCode, currencyCode])
 }

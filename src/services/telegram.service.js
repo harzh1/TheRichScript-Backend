@@ -1,3 +1,5 @@
+import { post, runFinancial } from './accounting.service.js';
+import { resolveCategoryId } from '../controllers/category.controller.js';
 import TelegramBot from 'node-telegram-bot-api';
 import { config } from '../config/config.js';
 import prisma from '../config/db.js';
@@ -14,7 +16,7 @@ export const initTelegramBot = () => {
     bot.onText(/(spent|earned)\s+(\d+)\s+(on|for|from)\s+(.+)/i, async (msg, match) => {
         const chatId = msg.chat.id;
         const action = match[1].toLowerCase();
-        const amount = Number(match[2]);
+        const amount = match[2];
         const description = match[4];
 
         const type = action === 'spent' ? 'EXPENSE' : 'INCOME';
@@ -30,37 +32,19 @@ export const initTelegramBot = () => {
 
             // Find a default asset to attach the transaction to
             const asset = await prisma.asset.findFirst({
-                where: { userId: user.id }
+                where: { userId: user.id, deletedAt: null }
             });
 
             if (!asset) {
                 return bot.sendMessage(chatId, "⚠️ Please create at least one Asset in FinSpace before logging transactions via Telegram.");
             }
 
-            await prisma.$transaction(async (tx) => {
-                await tx.transaction.create({
-                    data: {
-                        userId: user.id,
-                        assetId: asset.id,
-                        type,
-                        amount,
-                        category: 'MISCELLANEOUS',
-                        description,
-                        date: new Date()
-                    }
-                });
+            await runFinancial(user.id, async ctx => {
+                const categoryId = await resolveCategoryId(ctx.tx, user.id, 'MISCELLANEOUS');
+                return post(ctx, { assetId: asset.id, amount, type, categoryId, description });
+            }, { key: 'telegram:' + chatId + ':' + msg.message_id, fingerprint: String(msg.message_id) });
 
-                const newBalance = type === 'INCOME' 
-                    ? asset.value + amount 
-                    : asset.value - amount;
-
-                await tx.asset.update({
-                    where: { id: asset.id },
-                    data: { value: newBalance }
-                });
-            });
-
-            bot.sendMessage(chatId, `✅ Successfully logged ${type}: ₹${amount} for ${description}`);
+            bot.sendMessage(chatId, 'Logged ' + type + ' ' + amount + ' ' + asset.currency);
         } catch (err) {
             console.error('[Telegram Service Error]', err);
             bot.sendMessage(chatId, "❌ Error logging transaction. Please try again later.");

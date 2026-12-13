@@ -1,271 +1,80 @@
+import { deliverNotifications } from './outbox.service.js';
 import prisma from '../config/db.js';
+import { D, account, post, requireValid, runFinancial } from './accounting.service.js';
+import { fund } from './funding.service.js';
 
-export const runAllCronJobs = async () => {
-    console.log('Running auto-funding task...');
-    await processAutoFunding();
-    console.log('Running recurring plans task...');
-    await processRecurringPlans();
-};
+export function advance(date, frequency) {
+    const next = new Date(date);
+    if (frequency === 'DAILY' || frequency === 'WEEKLY') {
+        next.setUTCDate(next.getUTCDate() + (frequency === 'DAILY' ? 1 : 7));
+    } else {
+        requireValid(['MONTHLY','YEARLY'].includes(frequency), 'Missing frequency');
+        const day = next.getUTCDate();
+        next.setUTCDate(1);
+        next.setUTCMonth(next.getUTCMonth() + (frequency === 'MONTHLY' ? 1 : 12));
+        const end = new Date(next);
+        end.setUTCMonth(end.getUTCMonth() + 1, 0);
+        next.setUTCDate(Math.min(day, end.getUTCDate()));
+    }
+    return next;
+}
 
-const processAutoFunding = async () => {
-    try {
-        const now = new Date();
-        
-        // Process Goals
-        const goals = await prisma.goal.findMany({
-            where: {
-                recurringAmount: { gt: 0 },
-                recurringFrequency: { not: null },
-                sourceAssetId: { not: null }
-            }
+async function processOne(ctx, kind, scheduleId, now) {
+    const { tx, userId } = ctx;
+    const where = { id: scheduleId, userId };
+    let dueAt, transaction;
+    if (kind === 'GOAL') {
+        const goal = await tx.goal.findUnique({ where: { ...where, deletedAt: null } });
+        if (!goal?.sourceAssetId || !goal.recurringFrequency || !goal.recurringAmount?.gt(0)
+            || goal.currentAmount.gte(goal.targetAmount)) return false;
+        dueAt = goal.lastFundedAt ? advance(goal.lastFundedAt, goal.recurringFrequency) : now;
+        if (dueAt > now) return false;
+        const source = await account(ctx, goal.sourceAssetId);
+        requireValid(source.currency === goal.currency, 'Automatic funding requires a source in goal currency');
+        const amount = D.min(goal.recurringAmount, goal.targetAmount.minus(goal.currentAmount));
+        ({ transaction } = await fund(ctx, goal, { amount, assetId: source.id }, dueAt));
+    } else {
+        const plan = await tx.plannedExpense.findUnique({ where });
+        if (plan?.type !== 'RECURRING' || !plan.nextDueDate || plan.nextDueDate > now) return false;
+        dueAt = plan.nextDueDate;
+        transaction = await post(ctx, {
+            assetId: plan.assetId, toAssetId: plan.targetAssetId, categoryId: plan.categoryId,
+            type: plan.targetAssetId ? 'TRANSFER' : plan.txType, amount: plan.amount,
+            date: dueAt, description: plan.name
         });
+        await tx.plannedExpense.update({ where, data: { lastFundedAt: dueAt, nextDueDate: advance(dueAt, plan.frequency) } });
+    }
+    await tx.scheduleOccurrence.create({ data: { userId, kind, scheduleId, dueAt, transactionId: transaction.id } });
+    await tx.outboxEvent.create({ data: {
+        eventKey: 'scheduled:' + transaction.id,
+        payload: { userId, kind, scheduleId, transactionId: transaction.id }
+    } });
+    return true;
+}
 
-        for (const goal of goals) {
-            let nextFundingDate = new Date(now);
-            
-            if (goal.lastFundedAt) {
-                nextFundingDate = new Date(goal.lastFundedAt);
-                // Calculate when it SHOULD have run next
-                if (goal.recurringFrequency === 'DAILY') nextFundingDate.setDate(nextFundingDate.getDate() + 1);
-                else if (goal.recurringFrequency === 'WEEKLY') nextFundingDate.setDate(nextFundingDate.getDate() + 7);
-                else if (goal.recurringFrequency === 'MONTHLY') nextFundingDate.setMonth(nextFundingDate.getMonth() + 1);
-                else if (goal.recurringFrequency === 'YEARLY') nextFundingDate.setFullYear(nextFundingDate.getFullYear() + 1);
-            } else {
-                // If never funded, it's due immediately
-                nextFundingDate = new Date(now);
-                nextFundingDate.setMilliseconds(nextFundingDate.getMilliseconds() - 1); // ensure it's <= now
-            }
-
-            if (nextFundingDate.getTime() <= now.getTime() && parseFloat(goal.currentAmount) < parseFloat(goal.targetAmount)) {
-                await prisma.$transaction(async (tx) => {
-                    const asset = await tx.asset.findUnique({ where: { id: goal.sourceAssetId } });
-                    if (!asset) {
-                        console.log(`[CRON] Failed to auto-fund goal: ${goal.name}. Asset missing.`);
-                        return;
-                    }
-
-                    let currentAssetBalance = parseFloat(asset.value);
-                    let currentGoalAmount = parseFloat(goal.currentAmount);
-                    let loops = 0;
-                    
-                    let targetAsset = null;
-                    let currentTargetBalance = 0;
-                    if (goal.targetAssetId) {
-                        targetAsset = await tx.asset.findUnique({ where: { id: goal.targetAssetId } });
-                        if (targetAsset) currentTargetBalance = parseFloat(targetAsset.value);
-                    }
-                    let simulatedDate = new Date(nextFundingDate);
-                    // Prevent backdating further than creation date just in case
-                    if (goal.createdAt && simulatedDate < goal.createdAt) {
-                        simulatedDate = new Date(goal.createdAt);
-                    }
-
-                    let transactionsToCreate = [];
-
-                    while (simulatedDate.getTime() <= now.getTime() && currentGoalAmount < parseFloat(goal.targetAmount) && loops < 365) {
-                        const amountNeeded = parseFloat(goal.targetAmount) - currentGoalAmount;
-                        const fundAmount = Math.min(parseFloat(goal.recurringAmount), amountNeeded);
-
-                        if (currentAssetBalance < fundAmount) {
-                            console.log(`[CRON] Insufficient funds to continue funding goal: ${goal.name}`);
-                            break;
-                        }
-
-                        currentAssetBalance -= fundAmount;
-                        currentGoalAmount += fundAmount;
-                        if (targetAsset) currentTargetBalance += fundAmount;
-                        
-                        if (goal.targetAssetId && targetAsset && goal.targetAssetId !== asset.id) {
-                            // Different source and target assets — create a TRANSFER
-                            transactionsToCreate.push({
-                                userId: goal.userId,
-                                assetId: asset.id,
-                                toAssetId: targetAsset.id,
-                                type: 'TRANSFER',
-                                amount: fundAmount,
-                                currency: asset.currency || 'INR',
-                                exchangeRate: 1.0,
-                                targetAmount: fundAmount,
-                                baseAmount: fundAmount,
-                                description: `Auto-funding transfer for goal: ${goal.name}`,
-                                date: new Date(simulatedDate)
-                            });
-                        } else {
-                            // Same asset or no target — money earmarked for goal
-                            transactionsToCreate.push({
-                                userId: goal.userId,
-                                assetId: asset.id,
-                                type: 'TRANSFER',
-                                amount: fundAmount,
-                                currency: asset.currency || 'INR',
-                                exchangeRate: 1.0,
-                                baseAmount: fundAmount,
-                                description: `Auto-funding for goal: ${goal.name}`,
-                                date: new Date(simulatedDate)
-                            });
-                        }
-                        
-                        // Advance simulated date
-                        if (goal.recurringFrequency === 'DAILY') simulatedDate.setDate(simulatedDate.getDate() + 1);
-                        else if (goal.recurringFrequency === 'WEEKLY') simulatedDate.setDate(simulatedDate.getDate() + 7);
-                        else if (goal.recurringFrequency === 'MONTHLY') simulatedDate.setMonth(simulatedDate.getMonth() + 1);
-                        else if (goal.recurringFrequency === 'YEARLY') simulatedDate.setFullYear(simulatedDate.getFullYear() + 1);
-                        
-                        loops++;
-                    }
-
-                    if (transactionsToCreate.length > 0) {
-                        await tx.transaction.createMany({ data: transactionsToCreate });
-                    }
-
-                    if (loops > 0) {
-                        await tx.asset.update({
-                            where: { id: asset.id },
-                            data: { value: currentAssetBalance }
-                        });
-                        
-                        if (targetAsset) {
-                            await tx.asset.update({
-                                where: { id: targetAsset.id },
-                                data: { value: currentTargetBalance }
-                            });
-                        }
-
-                        await tx.goal.update({
-                            where: { id: goal.id },
-                            data: { 
-                                currentAmount: currentGoalAmount,
-                                lastFundedAt: now
-                            }
-                        });
-                        console.log(`[CRON] Successfully auto-funded goal ${goal.name} for ${loops} cycles.`);
-                    }
-                });
+export async function runAllCronJobs(userId, now = new Date()) {
+    const select = { id: true, userId: true };
+    const goals = await prisma.goal.findMany({ select, where: {
+        userId, deletedAt: null, recurringAmount: { gt: 0 }, recurringFrequency: { not: null }, sourceAssetId: { not: null }
+    } });
+    const plans = await prisma.plannedExpense.findMany({ select, where: {
+        userId, type: 'RECURRING', nextDueDate: { lte: now }
+    } });
+    const errors = [];
+    for (const [kind, schedules] of [['GOAL', goals], ['PLAN', plans]]) {
+        for (const item of schedules) {
+            try {
+                for (let i = 0; i < 365; i++) {
+                    const posted = await runFinancial(item.userId, ctx => processOne(ctx, kind, item.id, now));
+                    if (!posted) break;
+                }
+            } catch (error) {
+                console.error('Schedule failed', kind, item.id, error.code || error.name);
+                errors.push(error);
             }
         }
-    } catch (error) {
-        console.error('[CRON] Error in auto-funding task:', error);
     }
-};
-
-const processRecurringPlans = async () => {
-    try {
-        const now = new Date();
-        const targetDate = new Date(now);
-
-        const plans = await prisma.plannedExpense.findMany({
-            where: {
-                type: 'RECURRING',
-                nextDueDate: { lte: targetDate }
-            }
-        });
-
-        for (const plan of plans) {
-            await prisma.$transaction(async (tx) => {
-                const asset = await tx.asset.findUnique({ where: { id: plan.assetId } });
-                if (!asset) {
-                    console.log(`[CRON] Failed to process plan: ${plan.name}. Asset missing.`);
-                    return;
-                }
-                
-                const isIncome = plan.txType === 'INCOME';
-                let currentAssetBalance = parseFloat(asset.value);
-                let currentNextDate = new Date(plan.nextDueDate);
-                let loops = 0;
-                
-                let targetAsset = null;
-                let currentTargetBalance = 0;
-                if (plan.targetAssetId) {
-                    targetAsset = await tx.asset.findUnique({ where: { id: plan.targetAssetId } });
-                    if (targetAsset) currentTargetBalance = parseFloat(targetAsset.value);
-                }
-
-                let transactionsToCreate = [];
-
-                while (currentNextDate.getTime() <= now.getTime() && loops < 365) {
-                    if (!isIncome && currentAssetBalance < parseFloat(plan.amount)) {
-                        console.log(`[CRON] Insufficient funds to continue processing plan: ${plan.name} at ${currentNextDate.toISOString()}`);
-                        break;
-                    }
-
-                    // Update balances
-                    currentAssetBalance = isIncome 
-                        ? currentAssetBalance + parseFloat(plan.amount) 
-                        : currentAssetBalance - parseFloat(plan.amount);
-                        
-                    if (targetAsset) {
-                        currentTargetBalance += parseFloat(plan.amount);
-                    }
-
-                    // Create historical transaction
-                    if (plan.targetAssetId && targetAsset && plan.targetAssetId !== asset.id) {
-                        transactionsToCreate.push({
-                            userId: plan.userId,
-                            assetId: asset.id,
-                            toAssetId: targetAsset.id,
-                            type: 'TRANSFER',
-                            amount: parseFloat(plan.amount),
-                            currency: asset.currency || 'INR',
-                            exchangeRate: 1.0,
-                            targetAmount: parseFloat(plan.amount),
-                            baseAmount: parseFloat(plan.amount),
-                            categoryId: plan.categoryId,
-                            description: `Auto-transfer: ${plan.name}`,
-                            date: new Date(currentNextDate)
-                        });
-                    } else {
-                        transactionsToCreate.push({
-                            userId: plan.userId,
-                            assetId: asset.id,
-                            type: isIncome ? 'INCOME' : 'EXPENSE',
-                            amount: parseFloat(plan.amount),
-                            currency: asset.currency || 'INR',
-                            exchangeRate: 1.0,
-                            baseAmount: parseFloat(plan.amount),
-                            categoryId: plan.categoryId,
-                            description: `Auto-${isIncome ? 'income' : 'expense'}: ${plan.name}`,
-                            date: new Date(currentNextDate)
-                        });
-                    }
-                    
-                    // Advance date
-                    if (plan.frequency === 'DAILY') currentNextDate.setDate(currentNextDate.getDate() + 1);
-                    else if (plan.frequency === 'WEEKLY') currentNextDate.setDate(currentNextDate.getDate() + 7);
-                    else if (plan.frequency === 'MONTHLY') currentNextDate.setMonth(currentNextDate.getMonth() + 1);
-                    else if (plan.frequency === 'YEARLY') currentNextDate.setFullYear(currentNextDate.getFullYear() + 1);
-                    
-                    loops++;
-                }
-
-                if (transactionsToCreate.length > 0) {
-                    await tx.transaction.createMany({ data: transactionsToCreate });
-                }
-
-                if (loops > 0) {
-                    await tx.asset.update({
-                        where: { id: asset.id },
-                        data: { value: currentAssetBalance }
-                    });
-                    
-                    if (targetAsset) {
-                        await tx.asset.update({
-                            where: { id: targetAsset.id },
-                            data: { value: currentTargetBalance }
-                        });
-                    }
-
-                    await tx.plannedExpense.update({
-                        where: { id: plan.id },
-                        data: { 
-                            lastFundedAt: now,
-                            nextDueDate: currentNextDate
-                        }
-                    });
-                    console.log(`[CRON] Successfully processed plan ${plan.name} for ${loops} cycles.`);
-                }
-            });
-        }
-    } catch (error) {
-        console.error('[CRON] Error in recurring plans task:', error);
-    }
-};
+    // Drain the backlog in bounded batches, including events from previous runs.
+    while (await deliverNotifications(userId) === 100) { /* continue */ }
+    if (errors.length) throw new AggregateError(errors, 'Some scheduled postings failed');
+}

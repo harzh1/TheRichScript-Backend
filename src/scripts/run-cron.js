@@ -8,10 +8,9 @@ const run = async () => {
         console.log('Cron job execution completed successfully.');
     } catch (error) {
         console.error('Error during cron execution:', error);
-        process.exit(1);
+        process.exitCode = 1;
     } finally {
         await prisma.$disconnect();
-        process.exit(0);
     }
 };
 

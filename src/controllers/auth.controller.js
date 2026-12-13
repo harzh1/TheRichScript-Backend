@@ -53,8 +53,7 @@ export const register = async (req, res) => {
                 lastName,
                 email,
                 passwordHash: hashedPassword,
-                country: country ? country.trim().toUpperCase() : 'IN',
-                currency: currency ? currency.trim().toUpperCase() : 'INR'
+                country, currency
             }
         });
 
@@ -79,7 +78,7 @@ export const login = async (req, res) => {
         const { email, password } = req.body;
 
         const user = await prisma.user.findUnique({ where: { email } });
-        if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+        if (!user || !user.isActive || user.deletedAt || !(await bcrypt.compare(password, user.passwordHash))) {
             return res.status(401).json({ success: false, error: 'Invalid email or password.' });
         }
 
@@ -122,6 +121,10 @@ export const getMe = async (req, res) => {
 export const updateProfile = async (req, res) => {
     try {
         const { firstName, lastName, country, currency } = req.body;
+        if (currency && await prisma.transaction.findFirst({
+            where: { userId: req.user.userId, reportingCurrency: { not: currency.trim().toUpperCase() } },
+            select: { id: true }
+        })) return res.status(409).json({ success: false, error: 'Reporting currency is fixed after posting' });
         
         const user = await prisma.user.update({
             where: { id: req.user.userId },
@@ -129,7 +132,7 @@ export const updateProfile = async (req, res) => {
                 ...(firstName && { firstName }),
                 ...(lastName !== undefined && { lastName }),
                 ...(country && { country }),
-                ...(currency && { currency })
+                ...(currency && { currency: currency.trim().toUpperCase() })
             }
         });
 
@@ -230,6 +233,9 @@ export const deleteAccount = async (req, res) => {
         }
 
         const userId = req.user.userId;
+        if (await prisma.journal.findFirst({ where: { userId }, select: { id: true } })) {
+            return res.status(409).json({ success: false, error: 'Posted financial history requires a reviewed data removal.' });
+        }
 
         await prisma.$transaction([
             prisma.notification.deleteMany({
@@ -301,7 +307,7 @@ export const refreshTokenHandler = async (req, res) => {
             return res.status(401).json({ success: false, error: 'Invalid or expired refresh token.' });
         }
 
-        if (!tokenRecord.user) {
+        if (!tokenRecord.user?.isActive || tokenRecord.user.deletedAt) {
             return res.status(401).json({ success: false, error: 'Associated user no longer exists.' });
         }
 

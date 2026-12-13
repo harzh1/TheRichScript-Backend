@@ -1,3 +1,4 @@
+import { positive, rate } from './money.js';
 import { z } from 'zod';
 
 export const createDebtSchema = z.object({
@@ -6,9 +7,9 @@ export const createDebtSchema = z.object({
     type: z.enum(['LENT', 'BORROWED'], { required_error: 'Type must be LENT or BORROWED' }),
     person: z.string().optional(),
     personName: z.string().optional(),
-    amount: z.coerce.number().positive('Amount must be greater than 0'),
+    amount: positive,
     currency: z.string().length(3, 'Currency must be a 3-letter ISO code').toUpperCase().optional(),
-    exchangeRate: z.coerce.number().positive('Exchange rate must be positive').optional(),
+    exchangeRate: rate.optional(),
     dueDate: z.string().optional(),
     contactId: z.string().uuid('Invalid Contact ID').optional().nullable(),
     notes: z.string().optional().nullable()
@@ -23,10 +24,10 @@ export const settleDebtSchema = z.object({
     id: z.string().uuid('Invalid Debt ID'),
   }),
   body: z.object({
-    amount: z.coerce.number().positive('Amount must be greater than 0'),
+    amount: positive,
     assetId: z.string().uuid('Invalid Asset ID'),
-    settleAssetAmount: z.coerce.number().positive('Settle asset amount must be positive').optional(),
-    exchangeRate: z.coerce.number().positive('Exchange rate must be positive').optional()
+    settleAssetAmount: positive.optional(),
+    exchangeRate: rate.optional()
   })
 });
 
@@ -39,7 +40,7 @@ export const updateDebtSchema = z.object({
     type: z.enum(['LENT', 'BORROWED']).optional(),
     person: z.string().optional(),
     personName: z.string().optional(),
-    amount: z.coerce.number().positive('Amount must be greater than 0').optional(),
+    amount: positive.optional(),
     currency: z.string().length(3, 'Currency must be a 3-letter ISO code').toUpperCase().optional(),
     dueDate: z.string().optional().nullable(),
     contactId: z.string().uuid('Invalid Contact ID').optional().nullable(),

@@ -1,3 +1,5 @@
+import referenceRoutes from './routes/reference.routes.js';
+import prisma from './config/db.js';
 import express from 'express';
 import cors from 'cors';
 import authRoutes from './routes/auth.routes.js';
@@ -13,7 +15,6 @@ import userRoutes from './routes/user.routes.js';
 import cronRoutes from './routes/cron.routes.js';
 import contactRoutes from './routes/contact.routes.js';
 import notificationRoutes from './routes/notification.routes.js';
-import { initTelegramBot } from './services/telegram.service.js';
 
 const app = express();
 
@@ -26,14 +27,18 @@ app.use(cors({
     ],
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-    allowedHeaders: ['Content-Type', 'Authorization']
+    allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key']
 }));
 app.use(express.json());
 
-// Initialize Telegram bot if token exists
-if (process.env.TELEGRAM_BOT_TOKEN) {
-    initTelegramBot();
-}
+app.get('/api/ready', async (req, res) => {
+    try {
+        await prisma.journal.findFirst({ select: { id: true } });
+        res.json({ status: 'ready' });
+    } catch {
+        res.status(503).json({ status: 'unavailable' });
+    }
+});
 
 app.get('/', (req, res) => {
     res.json({ success: true, status: 'online', service: 'TheRichScript Backend API', timestamp: new Date().toISOString() });
@@ -56,6 +61,7 @@ app.use('/api/user', userRoutes);
 app.use('/api/cron', cronRoutes);
 app.use('/api/contacts', contactRoutes);
 app.use('/api/notifications', notificationRoutes);
+app.use('/api', referenceRoutes);
 
 app.use((err, req, res, next) => {
     console.error('[Global Error]', err.stack);

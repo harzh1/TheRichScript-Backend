@@ -78,8 +78,9 @@ export const getIncomeSources = async (req, res) => {
                     select: { id: true, name: true }
                 },
                 transactions: {
+                    where: { deletedAt: null, linkedDebtId: null },
                     select: {
-                        amount: true,
+                        baseAmount: true,
                         date: true
                     },
                     orderBy: { date: 'desc' }
@@ -97,7 +98,7 @@ export const getIncomeSources = async (req, res) => {
             await prisma.transaction.updateMany({
                 where: {
                     userId,
-                    type: 'INCOME',
+                    type: 'INCOME', deletedAt: null, linkedDebtId: null,
                     incomeSourceId: null
                 },
                 data: {
@@ -108,7 +109,7 @@ export const getIncomeSources = async (req, res) => {
 
         // Map and compute stats for each source
         const mappedSources = sources.map(source => {
-            const totalReceived = source.transactions.reduce((acc, t) => acc + parseFloat(t.amount), 0);
+            const totalReceived = source.transactions.reduce((acc, t) => acc + parseFloat(t.baseAmount), 0);
             const transactionCount = source.transactions.length;
             const lastReceivedDate = source.transactions.length > 0 ? source.transactions[0].date : null;
 
@@ -157,18 +158,18 @@ export const getIncomeSourcesSummary = async (req, res) => {
                 where: { userId }
             }),
             prisma.transaction.aggregate({
-                _sum: { amount: true },
+                _sum: { baseAmount: true },
                 where: {
                     userId,
-                    type: 'INCOME',
+                    type: 'INCOME', deletedAt: null, linkedDebtId: null,
                     date: { gte: startOfMonth }
                 }
             }),
             prisma.transaction.aggregate({
-                _sum: { amount: true },
+                _sum: { baseAmount: true },
                 where: {
                     userId,
-                    type: 'INCOME',
+                    type: 'INCOME', deletedAt: null, linkedDebtId: null,
                     date: { gte: startOfYear }
                 }
             })
@@ -207,8 +208,8 @@ export const getIncomeSourcesSummary = async (req, res) => {
                 totalActiveExpectedMonthly,
                 totalPassiveExpectedMonthly,
                 totalExpectedMonthly: totalActiveExpectedMonthly + totalPassiveExpectedMonthly,
-                totalReceivedThisMonth: parseFloat(monthInflow._sum.amount) || 0,
-                totalReceivedThisYear: parseFloat(yearInflow._sum.amount) || 0,
+                totalReceivedThisMonth: parseFloat(monthInflow._sum.baseAmount) || 0,
+                totalReceivedThisYear: parseFloat(yearInflow._sum.baseAmount) || 0,
                 totalSourcesCount: sources.length,
                 activeSourcesCount,
                 passiveSourcesCount

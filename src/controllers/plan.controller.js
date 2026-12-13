@@ -1,5 +1,6 @@
 import prisma from '../config/db.js';
 import { resolveCategoryId } from './category.controller.js';
+import { account, dateOf, endpoint, money, requireValid } from '../services/accounting.service.js';
 
 export const getPlans = async (req, res) => {
     try {
@@ -23,113 +24,32 @@ export const getPlans = async (req, res) => {
     }
 };
 
-export const createPlan = async (req, res) => {
-    try {
-        const { assetId, targetAssetId, name, category, amount, type, txType, frequency, nextDueDate } = req.body;
 
-        const plan = await prisma.$transaction(async (tx) => {
-            const categoryId = await resolveCategoryId(tx, req.user.userId, category);
-
-            return tx.plannedExpense.create({
-                data: {
-                    userId: req.user.userId,
-                    assetId,
-                    ...(targetAssetId && { targetAssetId }),
-                    name,
-                    categoryId,
-                    amount: parseFloat(amount),
-                    type: type.toUpperCase(),
-                    txType: txType ? txType.toUpperCase() : 'EXPENSE',
-                    ...(frequency && { frequency: frequency.toUpperCase() }),
-                    ...(nextDueDate && { nextDueDate: new Date(nextDueDate) })
-                },
-                include: { category: true, asset: true, targetAsset: true }
-            });
-        });
-
-        res.status(201).json({
-            success: true,
-            data: {
-                ...plan,
-                category: plan.category.name,
-                categoryId: plan.categoryId,
-                sourceAssetName: plan.asset?.name || null,
-                targetAssetName: plan.targetAsset?.name || null
-            }
-        });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+async function save(ctx, { params, body }) {
+    const { tx, userId } = ctx;
+    const old = params.id ? await tx.plannedExpense.findUnique({ where: { id: params.id, userId } }) : {};
+    requireValid(old, 'Plan not found', 404);
+    const b = { ...old, ...body };
+    const asset = await account(ctx, b.assetId);
+    if (b.targetAssetId) {
+        await account(ctx, b.targetAssetId);
+        requireValid(b.targetAssetId !== asset.id && b.txType !== 'INCOME', 'Invalid plan target');
     }
-};
+    requireValid(b.txType !== 'TRANSFER' || b.targetAssetId, 'Transfer destination required');
+    requireValid(b.type !== 'RECURRING' || (b.frequency && b.nextDueDate), 'Frequency and due date required');
+    const data = {
+        userId, assetId: asset.id, currency: asset.currency, targetAssetId: b.targetAssetId,
+        categoryId: body.category ? await resolveCategoryId(tx, userId, body.category) : old.categoryId,
+        name: b.name, type: b.type, txType: b.targetAssetId ? 'TRANSFER' : b.txType || 'EXPENSE',
+        frequency: b.frequency, nextDueDate: b.nextDueDate ? dateOf(b.nextDueDate) : null, amount: money(b.amount)
+    };
+    const include = { category: true, asset: true, targetAsset: true };
+    const plan = old.id ? await tx.plannedExpense.update({ where: { id: old.id }, data, include })
+        : await tx.plannedExpense.create({ data, include });
+    return { ...plan, category: plan.category.name, sourceAssetName: plan.asset.name, targetAssetName: plan.targetAsset?.name || null };
+}
 
-export const updatePlan = async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { assetId, targetAssetId, name, category, amount, frequency, nextDueDate, txType } = req.body;
-
-        const updateData = {};
-
-        if (assetId) updateData.assetId = assetId;
-        if (targetAssetId !== undefined) updateData.targetAssetId = targetAssetId || null;
-        if (name) updateData.name = name;
-        if (amount !== undefined) updateData.amount = parseFloat(amount);
-        if (frequency) updateData.frequency = frequency.toUpperCase();
-        if (nextDueDate) updateData.nextDueDate = new Date(nextDueDate);
-        if (txType) updateData.txType = txType.toUpperCase();
-
-        const result = await prisma.$transaction(async (tx) => {
-            // Resolve category if provided
-            if (category) {
-                updateData.categoryId = await resolveCategoryId(tx, req.user.userId, category);
-            }
-
-            const plan = await tx.plannedExpense.updateMany({
-                where: { id, userId: req.user.userId },
-                data: updateData
-            });
-
-            if (plan.count === 0) {
-                throw new Error('Plan not found or already deleted');
-            }
-
-            return tx.plannedExpense.findUnique({
-                where: { id },
-                include: { category: true, asset: true, targetAsset: true }
-            });
-        });
-
-        res.status(200).json({
-            success: true,
-            data: {
-                ...result,
-                category: result.category.name,
-                categoryId: result.categoryId,
-                sourceAssetName: result.asset?.name || null,
-                targetAssetName: result.targetAsset?.name || null
-            }
-        });
-    } catch (error) {
-        if (error.message === 'Plan not found or already deleted') {
-            return res.status(404).json({ success: false, error: error.message });
-        }
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
-
-export const deletePlan = async (req, res) => {
-    try {
-        const { id } = req.params;
-
-        const deleted = await prisma.plannedExpense.deleteMany({
-            where: { id, userId: req.user.userId }
-        });
-
-        if (deleted.count === 0) {
-            return res.status(404).json({ success: false, error: 'Plan not found or already deleted' });
-        }
-
-        res.status(200).json({ success: true, message: 'Plan deleted' });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
+export const createPlan = endpoint(save, 201);
+export const updatePlan = endpoint(save);
+export const deletePlan = endpoint(({ tx, userId }, { params }) =>
+    tx.plannedExpense.delete({ where: { id: params.id, userId } }));

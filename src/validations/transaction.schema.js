@@ -1,3 +1,4 @@
+import { positive, rate } from './money.js';
 import { z } from 'zod';
 
 export const createTransactionSchema = z.object({
@@ -5,10 +6,10 @@ export const createTransactionSchema = z.object({
     assetId: z.string().uuid('Invalid Asset ID'),
     toAssetId: z.string().uuid('Invalid target asset ID').optional().nullable(),
     type: z.enum(['INCOME', 'EXPENSE', 'TRANSFER'], { required_error: 'Type must be INCOME, EXPENSE, or TRANSFER' }),
-    amount: z.coerce.number().positive('Amount must be greater than 0'),
+    amount: positive,
     currency: z.string().length(3, 'Currency must be a 3-letter ISO code').toUpperCase().optional(),
-    exchangeRate: z.coerce.number().positive('Exchange rate must be positive').optional(),
-    targetAmount: z.coerce.number().positive('Target amount must be positive').optional(),
+    exchangeRate: rate.optional(),
+    targetAmount: positive.optional(),
     category: z.string().min(1, 'Category cannot be empty').optional().nullable(),
     incomeSourceId: z.string().uuid().optional().nullable(),
     incomeSource: z.string().optional().nullable(),
@@ -32,10 +33,10 @@ export const updateTransactionSchema = z.object({
     assetId: z.string().uuid('Invalid Asset ID').optional(),
     toAssetId: z.string().uuid('Invalid target asset ID').optional().nullable(),
     type: z.enum(['INCOME', 'EXPENSE', 'TRANSFER']).optional(),
-    amount: z.coerce.number().positive('Amount must be greater than 0').optional(),
+    amount: positive.optional(),
     currency: z.string().length(3, 'Currency must be a 3-letter ISO code').toUpperCase().optional(),
-    exchangeRate: z.coerce.number().positive('Exchange rate must be positive').optional(),
-    targetAmount: z.coerce.number().positive('Target amount must be positive').optional(),
+    exchangeRate: rate.optional(),
+    targetAmount: positive.optional(),
     category: z.string().min(1, 'Category cannot be empty').optional(),
     incomeSourceId: z.string().uuid().optional().nullable(),
     incomeSource: z.string().optional().nullable(),
