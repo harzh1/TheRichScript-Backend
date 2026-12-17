@@ -145,22 +145,4 @@ export const deleteCategory = async (req, res) => {
     }
 };
 
-/**
- * Helper: Resolves a category name to its UserCategory id,
- * creating the UserCategory if it doesn't exist.
- * Used internally by other controllers (transactions, plans, etc.)
- */
-export const resolveCategoryId = async (tx, userId, categoryName) => {
-    const uppercaseName = categoryName.toUpperCase();
-    const existing = await tx.userCategory.findUnique({
-        where: { userId_name: { userId, name: uppercaseName } }
-    });
-
-    if (existing) return existing.id;
-
-    const created = await tx.userCategory.create({
-        data: { userId, name: uppercaseName }
-    });
-
-    return created.id;
-};
+export { resolveCategoryId } from '../services/classification.service.js';

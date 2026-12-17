@@ -43,6 +43,7 @@ model User {
   notifications   Notification[]
   journals        Journal[]
   operations      FinancialOperation[]
+  agentConnections AgentConnection[]
   auditLogs       AuditLog[]
 }
 
@@ -502,4 +503,74 @@ model CountryCurrency {
   currency     Currency @relation(fields: [currencyCode], references: [code], onDelete: Restrict, onUpdate: Restrict)
 
   @@id([countryCode, currencyCode])
+}
+
+// OAuth public clients are pinned in deployment configuration. A grant never
+// authenticates the first-party API. Secret material is stored as SHA-256 only.
+model AgentConnection {
+  id           String @id @default(uuid())
+  userId       String
+  user         User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  clientId     String
+  clientName   String
+  resource     String
+  redirectUri  String
+  scopes       String[]
+  codeHash     String? @unique
+  challenge    String?
+  createdAt    DateTime @default(now())
+  activatedAt  DateTime?
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  policy       Json?
+  tokens       AgentToken[]
+  actions      AgentAction[]
+  events       AgentActivity[]
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model AgentToken {
+  accessHash   String @id
+  refreshHash  String @unique
+  connectionId String
+  connection   AgentConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  expiresAt    DateTime
+  rotatedAt    DateTime?
+
+  @@index([connectionId])
+}
+
+model AgentAction {
+  id             String @id @default(uuid())
+  connectionId   String
+  connection     AgentConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  requestId      String
+  fingerprint    String
+  tool           String
+  payload        Json
+  preview        Json
+  status         String @default("PENDING")
+  result         Json?
+  createdAt      DateTime @default(now())
+  expiresAt      DateTime
+  decidedAt      DateTime?
+  automaticSpend Decimal? @db.Decimal(19, 4)
+
+  @@unique([connectionId, requestId])
+  @@index([connectionId, status, expiresAt])
+  @@index([connectionId, decidedAt])
+}
+
+model AgentActivity {
+  id           String @id @default(uuid())
+  connectionId String
+  connection   AgentConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  tool         String
+  actionId     String?
+  event        String
+  createdAt    DateTime @default(now())
+
+  @@index([connectionId, createdAt])
 }

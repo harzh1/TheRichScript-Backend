@@ -146,7 +146,8 @@ async function journal(ctx, kind, transactionId, entries, reversalOfId) {
     // PostgreSQL applies these lines to Asset.value and checks each currency at commit.
     await tx.ledgerEntry.createMany({ data: entries.map((e, line) => ({ ...e, line, userId, journalId: id })) });
     await tx.auditLog.create({ data: { userId, entityType: 'Journal', entityId: id, action: 'CREATE',
-        newValues: { kind, transactionId: transactionId ?? null } } });
+        newValues: { kind, transactionId: transactionId ?? null,
+            ...(ctx.agentActionId && {agentActionId:ctx.agentActionId,agentConnectionId:ctx.connection.id}) } } });
 }
 
 export async function adjust(ctx, asset, value, kind = 'ADJUSTMENT') {

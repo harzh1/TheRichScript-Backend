@@ -38,6 +38,12 @@ app.use(cors({
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key']
 }));
+// Connect is opt-in. No new routes, tokens or database dependencies on existing installations.
+if (process.env.CONNECT_ORIGIN) {
+    const { connectRouter } = await import('./connect/server.js');
+    app.use(connectRouter(process.env.CONNECT_ORIGIN, JSON.parse(process.env.CONNECT_CLIENTS || '[]')));
+}
+
 app.use(express.json());
 
 app.get('/api/ready', async (req, res) => {

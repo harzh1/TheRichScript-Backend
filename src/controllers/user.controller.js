@@ -54,6 +54,7 @@ export const resetUserData = async (req, res) => {
         }
 
         await prisma.$transaction([
+            ...(process.env.CONNECT_ORIGIN ? [prisma.agentConnection.deleteMany({ where: { userId } })] : []),
             prisma.notification.deleteMany({ where: { userId } }),
             prisma.auditLog.deleteMany({ where: { userId } }),
             prisma.goal.deleteMany({ where: { userId } }),

@@ -1,0 +1,215 @@
+import { randomBytes, createHash, createHmac } from 'node:crypto';
+import express from 'express';
+import bcrypt from 'bcryptjs';
+import { rateLimit } from 'express-rate-limit';
+import { z } from 'zod';
+import prisma from '../config/db.js';
+import { runFinancial, requireValid } from '../services/accounting.service.js';
+
+export const scopes = {
+    'accounts:read': 'View accounts and balances',
+    'transactions:read': 'Read transaction history, descriptions and categories',
+    'analytics:read': 'View spending and income summaries',
+    'planning:read': 'View budgets, goals, debts, income sources and schedules',
+    'entries:write': 'Propose expense and income entries',
+    'transfers:write': 'Propose transfers between your accounts',
+    'corrections:write': 'Propose changes and reversals',
+    'planning:write': 'Propose budgets, goals, debts, accounts, income sources and recurring entries'
+};
+
+const random = () => randomBytes(32).toString('base64url');
+export const hash = s => createHash('sha256').update(s).digest('hex');
+export const activity = (tx, connectionId, tool, event, actionId) =>
+    tx.agentActivity.create({ data: { connectionId, tool, event, actionId } });
+const validUrl = (s, callback = false) => {
+    const url = new URL(s);
+    return !url.username && !url.password && !url.hash && !s.includes('#') &&
+        (url.protocol === 'https:' || ((callback || process.env.NODE_ENV !== 'production') &&
+            url.protocol === 'http:' && url.hostname === '127.0.0.1'));
+};
+
+// Public PKCE clients must be provisioned explicitly. Never fetch a client-supplied URL.
+export function settings(origin, registrations) {
+    if (!validUrl(origin) || origin !== new URL(origin).origin) throw Error('Invalid CONNECT_ORIGIN');
+    const clients = z.array(z.strictObject({
+        id: z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/),
+        name: z.string().regex(/^[A-Za-z0-9 ._-]{1,64}$/),
+        redirects: z.array(z.string().url().refine(s => validUrl(s,true))).min(1)
+    })).min(1).parse(registrations);
+    const byId = new Map(clients.map(c => [c.id, c]));
+    if (byId.size !== clients.length) throw Error('Duplicate Connect client');
+    return { origin, resource: origin + '/mcp', clients: byId };
+}
+
+export function allowed(cfg, grant) {
+    return grant && !grant.revokedAt && grant.expiresAt > new Date() &&
+        grant.resource === cfg.resource && cfg.clients.get(grant.clientId)?.name === grant.clientName &&
+        cfg.clients.get(grant.clientId)?.redirects.includes(grant.redirectUri);
+}
+
+export async function revoke(tx, id) {
+    const { count } = await tx.agentConnection.updateMany({ where: { id, revokedAt: null },
+        data: { revokedAt: new Date(), codeHash: null, challenge: null } });
+    if (count) {
+        await tx.agentAction.updateMany({ where: { connectionId: id, status: 'PENDING' },
+            data: { status: 'CANCELLED', decidedAt: new Date() } });
+        await activity(tx, id, 'connection', 'REVOKED');
+    }
+}
+
+const request = z.object({
+    response_type: z.literal('code'), client_id: z.string(), redirect_uri: z.string(),
+    resource: z.string(), code_challenge: z.string().regex(/^[\w-]{43}$/),
+    code_challenge_method: z.literal('S256'), state: z.string().max(1024).optional(),
+    scope: z.string().max(512).default('accounts:read')
+});
+const verifier = z.string().regex(/^[A-Za-z0-9._~-]{43,128}$/);
+const grantSchema = z.discriminatedUnion('grant_type', [
+    z.object({ grant_type: z.literal('authorization_code'), client_id: z.string(), resource: z.string(),
+        code: z.string().length(43), redirect_uri: z.string(), code_verifier: verifier }),
+    z.object({ grant_type: z.literal('refresh_token'), client_id: z.string(), resource: z.string().optional(),
+        refresh_token: z.string().length(43), scope: z.string().optional() })
+]);
+
+async function exchange(cfg, input) {
+    const initial = input.grant_type === 'authorization_code';
+    const lookup = initial ? { codeHash: hash(input.code) } :
+        { tokens: { some: { refreshHash: hash(input.refresh_token) } } };
+    const grant = await prisma.agentConnection.findFirst({ where: { ...lookup, clientId: input.client_id } });
+    if (!allowed(cfg, grant) || (input.resource && input.resource !== cfg.resource)) return;
+    return runFinancial(grant.userId, async ({ tx }) => {
+        const current = await tx.agentConnection.findUnique({ where: { id: grant.id } });
+        if (!allowed(cfg, current)) return null;
+        if (initial) {
+            if (current.codeHash !== lookup.codeHash || current.redirectUri !== input.redirect_uri ||
+                current.challenge !== createHash('sha256').update(input.code_verifier).digest('base64url')) return null;
+            await tx.agentConnection.update({ where: { id: grant.id }, data: {
+                codeHash: null, challenge: null, activatedAt: new Date(), expiresAt: new Date(Date.now()+30*86400000)
+            } });
+            await activity(tx, grant.id, 'connection', 'CONNECTED');
+        } else {
+            const token = await tx.agentToken.findUnique({ where: { refreshHash: hash(input.refresh_token) } });
+            if (!token || token.connectionId !== grant.id) return null;
+            if (token.rotatedAt) {
+                // Commit the family revocation even though the exchange fails.
+                await revoke(tx, grant.id);
+                return null;
+            }
+            if (input.scope && input.scope !== current.scopes.join(' ')) return null;
+            await tx.agentToken.update({ where: { accessHash: token.accessHash }, data: { rotatedAt: new Date() } });
+        }
+        const access = random(), refresh = random();
+        await tx.agentToken.create({ data: { connectionId: grant.id, accessHash: hash(access),
+            refreshHash: hash(refresh), expiresAt: new Date(Date.now() + 600000) } });
+        return { access_token: access, refresh_token: refresh, token_type: 'Bearer',
+            expires_in: 600, scope: current.scopes.join(' ') };
+    });
+}
+
+export async function authenticate(tx, cfg, digest) {
+    const token = await tx.agentToken.findUnique({ where: { accessHash: digest }, include: {
+        connection: { include: { user: { select: { isActive: true, deletedAt: true } } } }
+    } });
+    const c = token?.connection;
+    if (!allowed(cfg, c) || !c.activatedAt || !c.user.isActive || c.user.deletedAt ||
+        token.rotatedAt || token.expiresAt <= new Date()) return null;
+    return c;
+}
+
+function consentPage(client, requested, csrf) {
+    const checks = requested.map(scope => '<label><input type="checkbox" name="permission" value="' +
+        scope + '" ' + (scope.endsWith(':read') ? 'checked' : '') + '> ' + scopes[scope] + '</label>').join('');
+    return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+    <title>RichScript Connect</title><style>body{font:16px/1.45 system-ui;margin:4vh auto;max-width:30rem;padding:1rem;color-scheme:light dark}
+    h1{font-size:1.45rem}label{display:block;margin:.7rem 0}input:not([type=checkbox]),button{font:inherit;padding:.55rem;border-radius:.45rem;border:1px solid gray}
+    input:not([type=checkbox]){display:block;box-sizing:border-box;width:100%}button{margin:.75rem .4rem 0 0}button:first-of-type{background:#0866b4;color:white}</style>
+    <main><strong>RichScript Connect</strong><h1>Connect ${client.name}?</h1>
+    <p>Choose what this app may access for 30 days. Data you share can be retained by the app. You can disconnect in Settings.</p>
+    <form method="post"><input type="hidden" name="csrf" value="${csrf}">${checks}
+    <p>Review proposed changes in RichScript. Automatic expense recording is off by default.</p>
+    <label>Email<input type="email" autocomplete="username" name="email" required></label>
+    <label>Password<input type="password" autocomplete="current-password" name="password" required></label>
+    <button name="decision" value="allow">Sign in and allow</button>
+    <button name="decision" value="deny" formnovalidate>Cancel</button></form></main></html>`;
+}
+
+export function oauthRoutes(router, cfg) {
+    const { origin, resource, clients } = cfg;
+    const dummyHash = bcrypt.hash(random(), 10);
+    const metadata = { resource, authorization_servers: [origin], scopes_supported: Object.keys(scopes),
+        bearer_methods_supported: ['header'], resource_name: 'RichScript Connect' };
+    router.get(['/.well-known/oauth-protected-resource/mcp','/.well-known/oauth-protected-resource'],
+        (_, res) => res.json(metadata));
+    router.get('/.well-known/oauth-authorization-server', (_, res) => res.json({
+        issuer: origin, authorization_endpoint: origin + '/oauth/authorize', token_endpoint: origin + '/oauth/token',
+        revocation_endpoint: origin + '/oauth/revoke', response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code','refresh_token'], scopes_supported: Object.keys(scopes),
+        token_endpoint_auth_methods_supported: ['none'], code_challenge_methods_supported: ['S256']
+    }));
+    router.use('/oauth', express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 24 }),
+        rateLimit({ windowMs: 60000, limit: 100, standardHeaders: 'draft-7', legacyHeaders: false }));
+    router.post('/oauth/authorize', rateLimit({ windowMs: 60000, limit: 10, skipSuccessfulRequests: true }));
+    router.all('/oauth/authorize', async (req, res) => {
+        res.set({ 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+            'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
+        const q = request.parse(req.query);
+        const client = clients.get(q.client_id);
+        const requested = [...new Set(q.scope.split(' ').filter(Boolean))];
+        requireValid(client?.redirects.includes(q.redirect_uri) && q.resource === resource &&
+            requested.length && requested.every(k => Object.hasOwn(scopes, k)), 'Invalid authorization request');
+        const secure = origin.startsWith('https:');
+        const cookie = secure ? '__Host-rsconsent' : 'rsconsent';
+        const bind = nonce => createHmac('sha256', nonce).update(JSON.stringify(q)).digest('base64url');
+        if (req.method === 'GET') {
+            const nonce = random();
+            res.cookie(cookie, nonce, { httpOnly: true, secure, sameSite: 'strict', path: '/', maxAge: 300000 });
+            return res.type('html').send(consentPage(client, requested, bind(nonce)));
+        }
+        const nonce = req.get('Cookie')?.split(/;\s*/).find(v => v.startsWith(cookie+'='))?.slice(cookie.length+1);
+        const b = req.body;
+        requireValid(req.method === 'POST' && req.is('application/x-www-form-urlencoded') &&
+            req.get('Origin') === origin && nonce && b.csrf === bind(nonce), 'Invalid consent session', 403);
+        const callback = new URL(q.redirect_uri);
+        if (q.state) callback.searchParams.set('state', q.state);
+        callback.searchParams.set('iss', origin);
+        if (b.decision === 'deny') callback.searchParams.set('error', 'access_denied');
+        else {
+            const permissions = [...new Set([b.permission].flat())];
+            requireValid(b.decision === 'allow' && permissions.length && permissions.every(p => requested.includes(p)),
+                'Select at least one requested permission');
+            const email = z.string().email().max(254).parse(b.email);
+            const password = z.string().min(1).max(256).parse(b.password);
+            const user = await prisma.user.findUnique({ where: { email } });
+            const matches = await bcrypt.compare(password, user?.passwordHash || await dummyHash);
+            if (!user?.isActive || user.deletedAt || !matches)
+                return res.status(401).send('Sign-in failed. Go back and retry.');
+            const code = random();
+            await runFinancial(user.id, async ({tx}) => {
+                const current = await tx.user.findUnique({where:{id:user.id},select:{passwordHash:true,email:true}});
+                requireValid(current.passwordHash === user.passwordHash && current.email === email,'Sign in again',401);
+                await tx.agentConnection.create({ data: { userId: user.id, clientId: client.id, clientName: client.name,
+                    scopes: permissions, codeHash: hash(code), challenge: q.code_challenge, redirectUri: q.redirect_uri,
+                    resource, expiresAt: new Date(Date.now()+90000) } });
+            });
+            callback.searchParams.set('code', code);
+        }
+        res.clearCookie(cookie, { path: '/', secure, httpOnly: true, sameSite: 'strict' });
+        res.redirect(303, callback.href);
+    });
+    router.post('/oauth/token', async (req, res) => {
+        const input = grantSchema.safeParse(req.body);
+        if (!input.success || !req.is('application/x-www-form-urlencoded') || req.get('Authorization'))
+            return res.status(400).json({ error: 'invalid_request' });
+        const tokens = await exchange(cfg, input.data);
+        if (!tokens) return res.status(400).json({ error: 'invalid_grant' });
+        res.json(tokens);
+    });
+    router.post('/oauth/revoke', async (req, res) => {
+        const { token, client_id } = z.object({ token: z.string().max(512), client_id: z.string() }).parse(req.body);
+        const digest = hash(token);
+        const c = await prisma.agentConnection.findFirst({ where: { clientId: client_id,
+            tokens: { some: { OR: [{ accessHash: digest }, { refreshHash: digest }] } } } });
+        if (c) await runFinancial(c.userId, ({ tx }) => revoke(tx, c.id));
+        res.sendStatus(200);
+    });
+}
