@@ -10,14 +10,13 @@ import { activity, authenticate, hash, oauthRoutes, scopes, settings } from './o
 import { queries } from './queries.js';
 import { actions, submit } from './actions.js';
 import { management } from './management.js';
+import { contracts } from '../../connect/contracts.js';
 
-const catalog = new Map(Object.entries({ ...queries,...actions }).map(([name,def]) => {
-    const readOnlyHint = !!def.read;
-    const inputSchema = z.toJSONSchema(def.schema,{io:'input',target:'draft-7'});
-    return [name, { ...def, descriptor: { name, inputSchema,
-        description: def.description + (readOnlyHint ? '' :
-            ' Use a fresh UUID requestId per intent and reuse on retry. Amounts are decimal strings. PENDING requires owner approval in RichScript. Never report PENDING as posted.'),
-        annotations:{readOnlyHint,destructiveHint:!readOnlyHint,idempotentHint:true,openWorldHint:false} } }];
+const catalog = new Map(Object.entries(contracts).map(([name,def]) => {
+    const read = queries[name];
+    if (!!read !== def.descriptor.annotations.readOnlyHint || !!read === !!actions[name])
+        throw Error('Missing or conflicting handler for '+name);
+    return [name,{...def,read}];
 }));
 const visible = (grant, def) => def && (!def.scope || grant.scopes.includes(def.scope));
 const tools = grant => [...catalog.values()].filter(d => visible(grant,d)).map(d => d.descriptor);

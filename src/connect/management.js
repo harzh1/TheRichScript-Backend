@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { protect } from '../middlewares/auth.middleware.js';
 import { account, money, requireValid, runFinancial } from '../services/accounting.service.js';
 import { activity, allowed, revoke, scopes } from './oauth.js';
-import { decide, policySchema, precision } from './actions.js';
+import { policySchema } from '../../connect/contracts.js';
+import { decide, precision } from './actions.js';
 import prisma from '../config/db.js';
 
 const changes = async (userId,cfg) => {

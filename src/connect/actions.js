@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { contracts } from '../../connect/contracts.js';
 import { account, money, requireValid } from '../services/accounting.service.js';
 import { createTransaction, updateTransaction, deleteTransaction } from '../services/transaction.service.js';
 import { createAsset } from '../services/asset.service.js';
@@ -9,62 +9,34 @@ import { resolveCategoryId } from '../services/classification.service.js';
 import { activity, hash } from './oauth.js';
 import { receipt } from './queries.js';
 
-const id = z.uuid();
-const label = z.string().trim().min(1).max(120).regex(/^[^\p{Cc}\p{Cf}]+$/u);
-const currency = z.string().regex(/^[A-Z]{3}$/);
-const amount = z.string().regex(/^(?:0|[1-9]\d{0,14})(?:\.\d{1,4})?$/).refine(v => money(v,true).gt(0));
-const date = z.iso.datetime({ offset:true });
-const payment = { assetId:id, amount, currency };
-const entry = { ...payment, date, description:label, category:label };
-const frequency = z.enum(['DAILY','WEEKLY','MONTHLY','YEARLY']);
-export const policySchema = z.strictObject({ assetId:id, currency, perExpense:amount, daily:amount });
-const propose = (scope, description, shape, execute) => ({ scope, description,
-    schema:z.strictObject({ requestId:id, ...shape }), execute });
-const plan = (description, shape, execute) => propose('planning:write',description,shape,execute);
 const single = fn => async (ctx,b) => [(await fn(ctx,{body:b, params:{id:b.id}})).id];
 const book = (ctx,b,type) => createTransaction(ctx,{body:{ ...b,type }});
-const corrections = (description,shape,fn) => propose('corrections:write',description,{id,...shape},single(fn));
 export const actions = {
-    record_expense: propose('entries:write','Record a single expense from an explicit account.',entry,
-        async (ctx,b) => [(await book(ctx,b,'EXPENSE')).id]),
-    record_income: propose('entries:write','Record a single income entry.',{...entry,incomeSource:label.optional()},
-        async (ctx,b) => [(await book(ctx,b,'INCOME')).id]),
-    record_transactions_batch: propose('entries:write','Propose up to 20 expenses and incomes as one atomic batch.',
-        { entries:z.array(z.strictObject({...entry,type:z.enum(['EXPENSE','INCOME'])})).min(1).max(20) },
-        async (ctx,b) => {
-            const ids = [];
-            for (const row of b.entries) ids.push((await book(ctx,row,row.type)).id);
-            return ids;
-        }),
-    record_receipt: propose('entries:write','Propose one receipt total extracted by the client. Never submit both total and lines.',
-        { ...entry, receiptReference:label }, async (ctx,b) =>
-            [(await book(ctx,{...b,description:b.description+' · '+b.receiptReference},'EXPENSE')).id]),
-    record_transfer: propose('transfers:write','Record a same-currency transfer, without sending money.',
-        {...payment,toAssetId:id,description:label,date},async (ctx,b) => [(await book(ctx,b,'TRANSFER')).id]),
-    update_transaction: corrections('Correct a description or category without changing balances.',
-        { description:label, category:label },updateTransaction),
-    reverse_transaction: corrections('Reverse an unlinked transaction using its original ledger entries.',{},deleteTransaction),
-    create_account: plan('Create a financial account with an opening balance.',
-        { name:label,type:label,currency,value:z.union([z.literal('0'),amount]) },single(createAsset)),
-    create_goal: plan('Create a savings goal.',{ name:label,currency,targetAmount:amount,expectedDate:date },single(createGoal)),
-    fund_goal: plan('Record funding of a savings goal.',{ id,...payment },single(addFundsToGoal)),
-    record_debt: plan('Record a loan and its opening movement.',{ ...payment,type:z.enum(['LENT','BORROWED']),
-        personName:label,dueDate:date.optional() },single(createDebt)),
-    settle_debt: plan('Record a partial or complete repayment.',{id,...payment},single(settleDebt)),
-    create_subscription: plan('Create a recurring expense. Future entries run automatically when scheduling is enabled.',
-        {...payment,name:label,category:label,frequency,nextDueDate:date},
-        (ctx,b) => single(save)(ctx,{...b,type:'RECURRING',txType:'EXPENSE'})),
-    create_scheduled_transaction: plan('Schedule recurring entries. Future entries run automatically.',
-        {...payment,name:label,category:label,frequency,nextDueDate:date,txType:z.enum(['INCOME','EXPENSE','TRANSFER']),
-            targetAssetId:id.optional()},(ctx,b) => single(save)(ctx,{...b,type:'RECURRING'})),
-    set_budget: plan('Set a monthly category budget in reporting currency.',{category:label,currency,monthlyLimit:amount},
-        async ({tx,userId},b) => {
-            const categoryId = await resolveCategoryId(tx,userId,b.category);
-            await tx.userCategory.update({where:{id:categoryId,userId},data:{monthlyLimit:b.monthlyLimit}});
-            return [categoryId];
-        }),
-    create_income_source: plan('Create an income source.',{name:label,type:z.enum(['PASSIVE','ACTIVE']),isFixed:z.boolean()},
-        async ({tx,userId},b) => [(await tx.incomeSource.create({ data:{userId,name:b.name,type:b.type,isFixed:b.isFixed} })).id])
+    record_expense: async (ctx,b) => [(await book(ctx,b,'EXPENSE')).id],
+    record_income: async (ctx,b) => [(await book(ctx,b,'INCOME')).id],
+    record_transactions_batch: async (ctx,b) => {
+        const ids = [];
+        for (const row of b.entries) ids.push((await book(ctx,row,row.type)).id);
+        return ids;
+    },
+    record_receipt: async (ctx,b) =>
+        [(await book(ctx,{...b,description:b.description+' · '+b.receiptReference},'EXPENSE')).id],
+    record_transfer: async (ctx,b) => [(await book(ctx,b,'TRANSFER')).id],
+    update_transaction: single(updateTransaction),
+    reverse_transaction: single(deleteTransaction),
+    create_account: single(createAsset),
+    create_goal: single(createGoal),
+    fund_goal: single(addFundsToGoal),
+    record_debt: single(createDebt),
+    settle_debt: single(settleDebt),
+    create_subscription: (ctx,b) => single(save)(ctx,{...b,type:'RECURRING',txType:'EXPENSE'}),
+    create_scheduled_transaction: (ctx,b) => single(save)(ctx,{...b,type:'RECURRING'}),
+    set_budget: async ({tx,userId},b) => {
+        const categoryId = await resolveCategoryId(tx,userId,b.category);
+        await tx.userCategory.update({where:{id:categoryId,userId},data:{monthlyLimit:b.monthlyLimit}});
+        return [categoryId];
+    },
+    create_income_source: async ({tx,userId},b) => [(await tx.incomeSource.create({ data:{userId,name:b.name,type:b.type,isFixed:b.isFixed} })).id]
 };
 
 export async function precision(tx, code, values) {
@@ -111,7 +83,7 @@ async function review(ctx, tool, b) {
             item.holding = ref.targetAssetId ? (await account(ctx,ref.targetAssetId)).name : null;
             item.version = ref.updatedAt;
         }
-        if (actions[tool].scope === 'corrections:write') {
+        if (contracts[tool].scope === 'corrections:write') {
             const old = await tx.transaction.findUnique({ where:{id:row.id,userId,deletedAt:null},
                 select:{type:true,amount:true,currency:true,description:true,assetId:true,toAssetId:true,
                     date:true,updatedAt:true,goalId:true,linkedDebtId:true,targetAmount:true,category:{select:{name:true}}} });
@@ -132,13 +104,13 @@ const canonical = v => Array.isArray(v) ? v.map(canonical) :
 const fingerprint = v => hash(JSON.stringify(canonical(v)));
 
 async function execute(ctx,item,automaticSpend = null) {
-    const definition = actions[item.tool];
+    const definition = contracts[item.tool];
     requireValid(definition && ctx.connection.scopes.includes(definition.scope),'Permission revoked',403);
     const b = definition.schema.parse(item.payload);
     requireValid(fingerprint([item.tool,b]) === item.fingerprint &&
         fingerprint(await review(ctx,item.tool,b)) === fingerprint(item.preview),'Details changed. Request a fresh review.',409);
     ctx.agentActionId = item.id;
-    const ids = await definition.execute(ctx,b);
+    const ids = await actions[item.tool](ctx,b);
     const posted = await ctx.tx.agentAction.update({where:{id:item.id,status:'PENDING'},data:{
         status:'POSTED',decidedAt:new Date(),result:{ids},automaticSpend
     }});

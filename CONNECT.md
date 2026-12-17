@@ -24,7 +24,7 @@ Tests create synthetic users and financial records. The Connect test starts its 
 node --input-type=module -e "import app from './src/app.js'; app.listen(8080,'127.0.0.1')"
 ```
 
-Use a test account and the same API environment in WinUI. In a local MCP host that accepts stdio servers, adapt this example. The argument must be the absolute path to `connect/desktop.js`. The only package the bridge imports is the MCP SDK installed by the backend.
+Use a test account and the same API environment in WinUI. In a local MCP host that accepts stdio servers, adapt this example. The argument must be the absolute path to `connect/desktop.js`. Keep the bridge and its sibling contracts.js together. Both the MCP SDK and Zod are installed by the backend.
 
 ```json
 {
@@ -42,9 +42,20 @@ Use a test account and the same API environment in WinUI. In a local MCP host th
 ```
 
 1. Call `connect_richscript` and open the returned sign-in link yourself on the same computer. Verify the domain and app name. Enter credentials only on the RichScript page. Grant just the scopes you need. Leave writes unchecked for read-only use.
-2. Refresh the host's tool list after consent. The bridge requires support for tool list changes or rediscovery without process restart. It keeps tokens only in memory. Restarting the bridge requires sign-in again. Revoke unused grants in Settings.
+2. Return to the same chat after consent. The bridge advertises the configured public schemas at startup so cached tools work without a refresh. Data calls still require a token with the corresponding grant. A new sign-in link replaces the previous one. Complete the form within five minutes of loading it and the callback within 15 minutes of requesting the link. The bridge keeps tokens only in memory. Restarting the bridge requires sign-in again. Revoke unused grants in Settings.
 3. Ask “How much did I spend on food last week?” or “Record ₹120 for lunch today from Checking.” Confirm ambiguous matches and the time zone. Verify entries in **Settings → Connected apps**. A pending request expires after 15 minutes. Check `get_request` using the same request ID before retrying.
 4. Review the account and amount, then approve or reject. Verify both accounts after a transfer. Disconnect to revoke the grant and cancel outstanding requests. Previously approved recurring schedules continue until removed in RichScript.
+
+## Optional Codex protocol test
+
+After setting the isolated database variables above, use the installed Codex CLI to test the local MCP connection. The test creates a disposable configuration under `node_modules/.cache`, uses an ephemeral session, and never starts a model turn. It covers tool discovery before login, consent with a subset of scopes, an ungranted read, posting after owner review, duplicate retry and revocation.
+
+```powershell
+$env:RICHSCRIPT_TEST_CODEX = (Get-Command codex.exe).Source
+node --test test/codex-connect.test.js
+```
+
+The desktop bridge loads its code once per process. If a session was already open when you upgraded, the changes apply at its next launch. Keep the old session open to preserve its in-memory credentials.
 
 ## Remote hosts
 

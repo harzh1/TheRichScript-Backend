@@ -255,9 +255,17 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
         try {
             await desktop.connect(new StdioClientTransport({command:process.execPath,
                 args:['connect/desktop.js',issuer,'desktop',port]}));
-            assert.deepEqual((await desktop.listTools()).tools.map(t=>t.name),['connect_richscript']);
+            const cached = (await desktop.listTools()).tools.map(t=>t.name);
+            assert.deepEqual(cached.sort(),['connect_richscript','get_request','list_accounts']);
+            const before = await desktop.callTool({name:'list_accounts',arguments:{}});
+            assert.equal(before.isError,true);
+            assert.match(before.content[0].text,/Sign-in required/);
+            const old = new URL((await desktop.callTool({name:'connect_richscript',arguments:{}})).content[0].text);
             const auth = (await desktop.callTool({name:'connect_richscript',arguments:{}})).content[0].text;
             assert.equal(new URL(auth).origin,issuer);
+            assert.notEqual(new URL(auth).searchParams.get('state'),old.searchParams.get('state'));
+            const stale = new URLSearchParams({state:old.searchParams.get('state'),iss:issuer,error:'access_denied'});
+            assert.equal((await fetch(redirect+'?'+stale)).status,400);
             assert.equal((await fetch(redirect+'?state=bad')).status,400);
             const page = await fetch(auth);
             const csrf = /name="csrf" value="([^"]+)"/.exec(await page.text())[1];
@@ -268,8 +276,10 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
             const callback = approval.headers.get('location');
             assert.ok(callback.startsWith(redirect+'?'));
             assert.equal((await fetch(callback)).status,200);
-            assert.deepEqual((await desktop.listTools()).tools.map(t=>t.name).sort(),['get_request','list_accounts']);
-            const accounts = await desktop.callTool({name:'list_accounts',arguments:{}});
+            // The host still has only the list it fetched before login.
+            const accounts = await desktop.callTool({name:cached.find(n=>n==='list_accounts'),arguments:{}});
+            assert.equal(accounts.isError,false);
+            assert.deepEqual((await desktop.listTools()).tools.map(t=>t.name).sort(),cached);
             assert.equal(JSON.parse(accounts.content[0].text).data.length,3);
             assert.doesNotMatch(accounts.content[0].text,/access_token|refresh_token|passwordHash/);
             assert.equal((await desktop.callTool({name:'record_expense',arguments:expense})).isError,true);
