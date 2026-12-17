@@ -64,12 +64,21 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
         assert.equal((await fetch(base+wrong)).status,400);
         const r = await fetch(base+path);
         assert.equal(r.status,200);
+        assert.equal(r.headers.get('referrer-policy'),'strict-origin');
         const csrf = /name="csrf" value="([^"]+)"/.exec(await r.text())[1];
         const headers = {cookie:r.headers.get('set-cookie').split(';')[0],origin};
         const input = new URLSearchParams({email:owner.email,password,decision:'allow',csrf});
         for (const s of permissions) input.append('permission',s);
         assert.equal((await form(path,input,{...headers,origin:'https://evil.example'})).status,403);
+        if (permissions.length === 1) {
+            assert.equal((await form(path,input,{...headers,origin:'null'})).status,403);
+            assert.equal((await form(path,input,{origin})).status,403);
+            const altered = new URLSearchParams(input);
+            altered.set('csrf','invalid');
+            assert.equal((await form(path,altered,headers)).status,403);
+        }
         const redirect = await form(path,input,headers);
+        assert.equal(redirect.headers.get('referrer-policy'),'no-referrer');
         assert.equal(redirect.status,303);
         const callback = new URL(redirect.headers.get('location'));
         assert.equal(callback.searchParams.get('state'),'roundtrip');

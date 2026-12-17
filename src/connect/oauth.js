@@ -161,6 +161,9 @@ export function oauthRoutes(router, cfg) {
         const cookie = secure ? '__Host-rsconsent' : 'rsconsent';
         const bind = nonce => createHmac('sha256', nonce).update(JSON.stringify(q)).digest('base64url');
         if (req.method === 'GET') {
+            // A no-referrer document makes native HTML form POSTs send Origin: null.
+            // Send only the origin, never OAuth parameters. Keep no-referrer on redirects.
+            res.set('Referrer-Policy', 'strict-origin');
             const nonce = random();
             res.cookie(cookie, nonce, { httpOnly: true, secure, sameSite: 'strict', path: '/', maxAge: 300000 });
             return res.type('html').send(consentPage(client, requested, bind(nonce)));
@@ -168,7 +171,7 @@ export function oauthRoutes(router, cfg) {
         const nonce = req.get('Cookie')?.split(/;\s*/).find(v => v.startsWith(cookie+'='))?.slice(cookie.length+1);
         const b = req.body;
         requireValid(req.method === 'POST' && req.is('application/x-www-form-urlencoded') &&
-            req.get('Origin') === origin && nonce && b.csrf === bind(nonce), 'Invalid consent session', 403);
+            req.get('Origin') === origin && nonce && b.csrf === bind(nonce), 'Invalid consent session. Request a fresh sign-in link and complete it in the same browser within five minutes.', 403);
         const callback = new URL(q.redirect_uri);
         if (q.state) callback.searchParams.set('state', q.state);
         callback.searchParams.set('iss', origin);
