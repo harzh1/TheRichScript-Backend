@@ -1,3 +1,7 @@
+import { promisify } from 'node:util';
+import { execFile } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { readFile, stat } from 'node:fs/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -134,6 +138,21 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
         assert.ok(accounts.every(a=>a.id!==foreign.id));
         assert.equal((await fetch(base+'/mcp',{method:'POST',headers:{Origin:'https://evil.example'}})).status,403);
     });
+    await t.test('concurrent rate budget and parallel scoped reads',async () => {
+        const {consume} = await import('../src/connect/security.js');
+        const budgets = await Promise.all(Array.from({length:24},()=>consume('fixture',owner.id,7)));
+        assert.equal(budgets.filter(n=>!n).length,7);
+        assert.equal(await consume('fixture',other.id,7),0);
+        const samples = await Promise.all(Array.from({length:20},async ()=>{
+            const start = performance.now();
+            const rows = await tools('list_accounts',{},200,readOnly.access_token);
+            assert.equal(rows.length,2);
+            assert.ok(rows.every(a=>a.id!==foreign.id));
+            return Math.ceil(performance.now()-start);
+        }));
+        samples.sort((a,b)=>a-b);
+        t.diagnostic('20 parallel list_accounts calls, p50 '+samples[9]+' ms, p95 '+samples[18]+' ms');
+    });
     await t.test('official SDK handshake, discovery, approval, concurrent retries, exact balances',async () => {
         const client = new Client({name:'fixture',version:'1.0'});
         try {
@@ -142,13 +161,28 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
             }));
             const names = (await client.listTools()).tools.map(t=>t.name);
             assert.ok(names.includes('record_expense') && !names.includes('approve'));
+            const cursor = await api('/api/connect/changes');
+            assert.equal(cursor.supportsWait,true);
+            const waiting = api('/api/connect/changes?since='+cursor.revision);
+            await new Promise(resolve=>setTimeout(resolve,100));
+            const start = performance.now();
             const response = await client.callTool({name:'record_expense',arguments:expense});
+            const update = await waiting;
+            const elapsed = Math.ceil(performance.now()-start);
+            assert.equal(update.pending,1);
+            assert.notEqual(update.revision,cursor.revision);
+            assert.ok(elapsed<8000);
+            t.diagnostic('Pending request delivered in '+elapsed+' ms');
+            const overview = await manage();
+            assert.ok(overview.connections.find(c=>c.id===grant.id).lastUsedAt);
+            assert.equal(overview.history.find(h=>h.event==='PENDING').amount,'INR 25.50');
             assert.equal(JSON.parse(response.content[0].text).status,'PENDING');
         } finally { await client.close(); }
         assert.equal(await balance(source),'1000');
         const item = await pending();
         assert.equal((await api('/api/connect/changes')).pending,1);
         assert.equal((await api('/api/connect/changes',undefined,token(other))).pending,0);
+        assert.deepEqual(item.preview[0].balance,{before:'1000',after:'974.5'});
         await review(item,true,token(other),404);
         await review(item,true,bearer,401);
         await api('/api/connect/requests/'+item.id,{approve:true,fingerprint:'x'.repeat(64)},token(owner),'POST',409);
@@ -164,8 +198,26 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
         assert.equal(await balance(source),'974.5');
         assert.equal((await tools('record_expense',expense)).status,'POSTED');
         await tools('record_expense',{...expense,amount:'3'},409);
-        await accept('record_transfer',{assetId:source.id,toAssetId:destination.id,amount:'20',currency:'INR',
-            description:'Cash withdrawal',date:expense.date});
+        const transfer = {requestId:randomUUID(),assetId:source.id,toAssetId:destination.id,amount:'20',currency:'INR',
+            description:'Cash withdrawal',date:expense.date};
+        assert.equal((await tools('record_transfer',transfer)).status,'PENDING');
+        const proposal = await pending();
+        assert.deepEqual(proposal.preview[0].balance,{before:'974.5',after:'954.5'});
+        assert.deepEqual(proposal.preview[0].destinationBalance,{before:'10',after:'30'});
+        const exe = process.env.RICHSCRIPT_TEST_WINUI;
+        if (exe) {
+            assert.match(exe,/navigation-[a-z0-9-]+[\\/]bin[\\/]/i);
+            const output = join(dirname(exe),'timings.json');
+            const start = Date.now();
+            await promisify(execFile)(exe,[],{cwd:dirname(exe),timeout:45000,env:{
+                ...process.env,RICHSCRIPT_TEST_CONNECT:base,RICHSCRIPT_TEST_OWNER:jwt.sign(
+                    {userId:owner.id},process.env.JWT_SECRET,{expiresIn:'90s'})
+            }});
+            assert.ok((await stat(output)).mtimeMs >= start-1);
+            assert.equal((await readFile(output,'utf8')).slice(0,400),'Connect fixture passed');
+            t.diagnostic('WinUI verified both preview balances and approved the fixture transfer');
+        } else await review(proposal);
+        assert.equal((await tools('record_transfer',transfer)).status,'POSTED');
         assert.equal(await balance(source),'954.5');
         assert.equal(await balance(destination),'30');
     });
@@ -251,10 +303,14 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
         await new Promise(resolve=>placeholder.close(resolve));
         const redirect = 'http://127.0.0.1:'+port+'/callback';
         localApp.use(express.json(),connectRouter(issuer,[{id:'desktop',name:'Desktop',redirects:[redirect]}]));
-        const desktop = new Client({name:'local-host',version:'1.0.0'});
+        let desktop = new Client({name:'local-host',version:'1.0.0'});
+        const persistent=process.platform==='win32';
+        const profile=randomUUID();
+        const transport=()=>new StdioClientTransport({command:process.execPath,
+            args:['connect/desktop.js',issuer,'desktop',port],
+            env:persistent ? {RICHSCRIPT_REMEMBER_PROFILE:profile,LOCALAPPDATA:process.cwd()+'/node_modules/.cache/vault-'+profile} : {}});
         try {
-            await desktop.connect(new StdioClientTransport({command:process.execPath,
-                args:['connect/desktop.js',issuer,'desktop',port]}));
+            await desktop.connect(transport());
             const cached = (await desktop.listTools()).tools.map(t=>t.name);
             assert.deepEqual(cached.sort(),['connect_richscript','get_request','list_accounts']);
             const before = await desktop.callTool({name:'list_accounts',arguments:{}});
@@ -282,11 +338,52 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
             assert.deepEqual((await desktop.listTools()).tools.map(t=>t.name).sort(),cached);
             assert.equal(JSON.parse(accounts.content[0].text).data.length,3);
             assert.doesNotMatch(accounts.content[0].text,/access_token|refresh_token|passwordHash/);
+            if(persistent){
+                await desktop.close();
+                desktop=new Client({name:'reopened',version:'1.0.0'});
+                await desktop.connect(transport());
+                const restored=await desktop.callTool({name:'list_accounts',arguments:{}});
+                assert.equal(JSON.parse(restored.content[0].text).data.length,3);
+                t.diagnostic('Windows DPAPI restored the test connection across bridge restarts');
+            }
             assert.equal((await desktop.callTool({name:'record_expense',arguments:expense})).isError,true);
         } finally { await desktop.close(); http.close(); }
     });
+    await t.test('retention redacts old requests without deleting financial records',async ()=>{
+        const {maintain} = await import('../src/scripts/connect-maintenance.js');
+        await assert.rejects(maintain(db,1));
+        const old = new Date(Date.now()-100*86400000);
+        const item = await db.agentAction.findFirstOrThrow({where:{connectionId:grant.id,status:'POSTED'}});
+        await db.agentAction.update({where:{id:item.id},data:{createdAt:old,expiresAt:old}});
+        await maintain(db);
+        const after = await db.agentAction.findUniqueOrThrow({where:{id:item.id}});
+        assert.deepEqual(after.preview,[]);
+        assert.deepEqual(after.payload,{});
+        assert.deepEqual(after.result,item.result);
+        assert.equal(after.fingerprint,item.fingerprint);
+    });
+    await t.test('Telegram adapter records an expense once with a simulated API', async ()=>{
+        const {createTelegramBot} = await import('../src/services/telegram.service.js');
+        const replies = [];
+        const chat = Math.floor(Math.random()*1e12)+1;
+        await db.user.update({where:{id:other.id},data:{telegramChatId:String(chat)}});
+        const bot = createTelegramBot('12345:fixture',{fetch: async (url,options)=>{
+            const profile = {id:12345,is_bot:true,first_name:'Test',username:'fixture_bot'};
+            const getMe = String(url).endsWith('/getMe');
+            if (!getMe) replies.push(String(options.body));
+            return Response.json({ok:true,result:getMe ? profile : {message_id:42}});
+        }});
+        const message = {message_id:42,date:Math.floor(Date.now()/1000),chat:{id:chat,type:'private'},text:'spent 10 on lunch'};
+        try {
+            await bot.handleUpdate({update_id:1,message});
+            await bot.handleUpdate({update_id:2,message});
+            assert.equal(await balance(foreign),'90');
+            assert.equal(replies.length,2);
+        } finally { await bot.close(); }
+    });
     await t.test('planning cannot bypass transfer consent and password changes revoke grants',async () => {
-        const planning = await login(['planning:write','accounts:read']);
+        const planning = await login(['planning:write','accounts:read','entries:write']);
+        await tools('record_expense',expense,409,planning.access_token);
         const scheduled = {requestId:randomUUID(),assetId:source.id,targetAssetId:destination.id,currency:'INR',
             amount:'1',name:'Scheduled',category:'Transfers',frequency:'MONTHLY',txType:'TRANSFER',
             nextDueDate:new Date(Date.now()+86400000).toISOString()};

@@ -1,7 +1,8 @@
+import { notify } from './changes.js';
 import { randomBytes, createHash, createHmac } from 'node:crypto';
 import express from 'express';
 import bcrypt from 'bcryptjs';
-import { rateLimit } from 'express-rate-limit';
+import { throttle, alert } from './security.js';
 import { z } from 'zod';
 import prisma from '../config/db.js';
 import { runFinancial, requireValid } from '../services/accounting.service.js';
@@ -33,9 +34,11 @@ export function settings(origin, registrations) {
     if (!validUrl(origin) || origin !== new URL(origin).origin) throw Error('Invalid CONNECT_ORIGIN');
     const clients = z.array(z.strictObject({
         id: z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/),
-        name: z.string().regex(/^[A-Za-z0-9 ._-]{1,64}$/),
+        name: z.string().trim().min(1).regex(/^[A-Za-z0-9 ._-]{1,64}$/),
         redirects: z.array(z.string().url().refine(s => validUrl(s,true))).min(1)
     })).min(1).parse(registrations);
+    if (process.env.NODE_ENV === 'production' && Buffer.byteLength(process.env.JWT_SECRET || '') < 32)
+        throw Error('Production Connect requires a strong JWT_SECRET of at least 32 bytes');
     const byId = new Map(clients.map(c => [c.id, c]));
     if (byId.size !== clients.length) throw Error('Duplicate Connect client');
     return { origin, resource: origin + '/mcp', clients: byId };
@@ -77,7 +80,7 @@ async function exchange(cfg, input) {
         { tokens: { some: { refreshHash: hash(input.refresh_token) } } };
     const grant = await prisma.agentConnection.findFirst({ where: { ...lookup, clientId: input.client_id } });
     if (!allowed(cfg, grant) || (input.resource && input.resource !== cfg.resource)) return;
-    return runFinancial(grant.userId, async ({ tx }) => {
+    const result = await runFinancial(grant.userId, async ({ tx }) => {
         const current = await tx.agentConnection.findUnique({ where: { id: grant.id } });
         if (!allowed(cfg, current)) return null;
         if (initial) {
@@ -92,6 +95,7 @@ async function exchange(cfg, input) {
             if (!token || token.connectionId !== grant.id) return null;
             if (token.rotatedAt) {
                 // Commit the family revocation even though the exchange fails.
+                alert('refresh_replay',1);
                 await revoke(tx, grant.id);
                 return null;
             }
@@ -104,6 +108,8 @@ async function exchange(cfg, input) {
         return { access_token: access, refresh_token: refresh, token_type: 'Bearer',
             expires_in: 600, scope: current.scopes.join(' ') };
     });
+    if (initial || !result) notify(grant.userId);
+    return result;
 }
 
 export async function authenticate(tx, cfg, digest) {
@@ -116,21 +122,36 @@ export async function authenticate(tx, cfg, digest) {
     return c;
 }
 
-function consentPage(client, requested, csrf) {
-    const checks = requested.map(scope => '<label><input type="checkbox" name="permission" value="' +
-        scope + '" ' + (scope.endsWith(':read') ? 'checked' : '') + '> ' + scopes[scope] + '</label>').join('');
-    return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-    <title>RichScript Connect</title><style>body{font:16px/1.45 system-ui;margin:4vh auto;max-width:30rem;padding:1rem;color-scheme:light dark}
-    h1{font-size:1.45rem}label{display:block;margin:.7rem 0}input:not([type=checkbox]),button{font:inherit;padding:.55rem;border-radius:.45rem;border:1px solid gray}
-    input:not([type=checkbox]){display:block;box-sizing:border-box;width:100%}button{margin:.75rem .4rem 0 0}button:first-of-type{background:#0866b4;color:white}</style>
-    <main><strong>RichScript Connect</strong><h1>Connect ${client.name}?</h1>
-    <p>Choose what this app may access for 30 days. Data you share can be retained by the app. You can disconnect in Settings.</p>
-    <form method="post"><input type="hidden" name="csrf" value="${csrf}">${checks}
-    <p>Review proposed changes in RichScript. Automatic expense recording is off by default.</p>
+function page(title,body) {
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>${title} · RichScript Connect</title><style>
+    :root{color-scheme:light dark;--bg:#f2f5f6;--panel:white;--accent:#006a70;--muted:#495960;--line:#d9e2e4}
+    @media(prefers-color-scheme:dark){:root{--bg:#191b1d;--panel:#25282b;--accent:#8ce0e0;--muted:#c0cace;--line:#45494d}}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+    main{max-width:32rem;margin:clamp(12px,4vh,48px) auto;padding:clamp(16px,4vw,30px);border:1px solid var(--line);background:var(--panel);border-radius:16px}
+    strong{color:var(--accent)}h1{font-size:1.5rem;line-height:1.2;overflow-wrap:anywhere}p{color:var(--muted)}
+    fieldset{border:none;padding:0;margin:18px 0}legend{font-weight:600}label{display:block;margin:9px 0}
+    input{accent-color:var(--accent)}input[type=checkbox]{width:18px;height:18px;vertical-align:middle;margin:0 8px 2px 0}
+    input:not([type=checkbox]),button{font:inherit;padding:10px;border:1px solid var(--line);border-radius:7px;width:100%}
+    button{margin-top:10px}button[value=allow]{background:var(--accent);color:var(--panel);font-weight:600}
+    :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+    </style></head><body><main><strong>RichScript Connect</strong><h1>${title}</h1>${body}</main></body></html>`;
+}
+
+function consentPage(client,requested,csrf) {
+    const group=(write,title)=>{
+        const fields=requested.filter(s=>s.endsWith(write ? ':write' : ':read')).map(s=>
+            `<label><input type="checkbox" name="permission" value="${s}" ${write?'':'checked'}>${scopes[s]}</label>`).join('');
+        return fields ? `<fieldset><legend>${title}</legend>${fields}</fieldset>` : '';
+    };
+    return page('Connect '+client.name+'?',`<p>Access lasts 30 days. You can disconnect in Settings → Connected apps. This app may keep data you share.</p>
+    <form method="post"><input type="hidden" name="csrf" value="${csrf}">
+    ${group(false,'View your data')}${group(true,'Propose changes')}
+    <p>Review changes in RichScript before they are recorded. Automatic expense recording is off by default.</p>
     <label>Email<input type="email" autocomplete="username" name="email" required></label>
     <label>Password<input type="password" autocomplete="current-password" name="password" required></label>
     <button name="decision" value="allow">Sign in and allow</button>
-    <button name="decision" value="deny" formnovalidate>Cancel</button></form></main></html>`;
+    <button name="decision" value="deny" formnovalidate>Cancel</button></form>`);
 }
 
 export function oauthRoutes(router, cfg) {
@@ -147,8 +168,9 @@ export function oauthRoutes(router, cfg) {
         token_endpoint_auth_methods_supported: ['none'], code_challenge_methods_supported: ['S256']
     }));
     router.use('/oauth', express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 24 }),
-        rateLimit({ windowMs: 60000, limit: 100, standardHeaders: 'draft-7', legacyHeaders: false }));
-    router.post('/oauth/authorize', rateLimit({ windowMs: 60000, limit: 10, skipSuccessfulRequests: true }));
+        throttle('oauth',100));
+    router.post('/oauth/authorize', throttle('consent',24),
+        throttle('login',12,req=>String(req.body?.email||'').trim().toLowerCase()));
     router.all('/oauth/authorize', async (req, res) => {
         res.set({ 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
             'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
@@ -158,7 +180,7 @@ export function oauthRoutes(router, cfg) {
         requireValid(client?.redirects.includes(q.redirect_uri) && q.resource === resource &&
             requested.length && requested.every(k => Object.hasOwn(scopes, k)), 'Invalid authorization request');
         const secure = origin.startsWith('https:');
-        const cookie = secure ? '__Host-rsconsent' : 'rsconsent';
+        const cookie = (secure ? '__Host-rsconsent-' : 'rsconsent-') + hash(JSON.stringify(q)).slice(0,20);
         const bind = nonce => createHmac('sha256', nonce).update(JSON.stringify(q)).digest('base64url');
         if (req.method === 'GET') {
             // A no-referrer document makes native HTML form POSTs send Origin: null.
@@ -170,22 +192,24 @@ export function oauthRoutes(router, cfg) {
         }
         const nonce = req.get('Cookie')?.split(/;\s*/).find(v => v.startsWith(cookie+'='))?.slice(cookie.length+1);
         const b = req.body;
-        requireValid(req.method === 'POST' && req.is('application/x-www-form-urlencoded') &&
-            req.get('Origin') === origin && nonce && b.csrf === bind(nonce), 'Invalid consent session. Request a fresh sign-in link and complete it in the same browser within five minutes.', 403);
+        if (req.method !== 'POST' || !req.is('application/x-www-form-urlencoded') ||
+            req.get('Origin') !== origin || !nonce || b?.csrf !== bind(nonce))
+            return res.status(403).type('html').send(page('Sign-in session unavailable',
+                '<p>Request a fresh link from your agent. Open it in one browser and complete the form within five minutes.</p>'));
         const callback = new URL(q.redirect_uri);
         if (q.state) callback.searchParams.set('state', q.state);
         callback.searchParams.set('iss', origin);
         if (b.decision === 'deny') callback.searchParams.set('error', 'access_denied');
         else {
             const permissions = [...new Set([b.permission].flat())];
-            requireValid(b.decision === 'allow' && permissions.length && permissions.every(p => requested.includes(p)),
-                'Select at least one requested permission');
+            if(b.decision !== 'allow' || !permissions.length || !permissions.every(p => requested.includes(p)))
+                return res.status(400).type('html').send(page('Select a permission','<p>Go back and choose what you want to share, or cancel.</p>'));
             const email = z.string().email().max(254).parse(b.email);
             const password = z.string().min(1).max(256).parse(b.password);
             const user = await prisma.user.findUnique({ where: { email } });
             const matches = await bcrypt.compare(password, user?.passwordHash || await dummyHash);
             if (!user?.isActive || user.deletedAt || !matches)
-                return res.status(401).send('Sign-in failed. Go back and retry.');
+                return res.status(401).type('html').send(page('Could not sign in','<p>Check your email and password. Go back to try again.</p>'));
             const code = random();
             await runFinancial(user.id, async ({tx}) => {
                 const current = await tx.user.findUnique({where:{id:user.id},select:{passwordHash:true,email:true}});
@@ -212,7 +236,10 @@ export function oauthRoutes(router, cfg) {
         const digest = hash(token);
         const c = await prisma.agentConnection.findFirst({ where: { clientId: client_id,
             tokens: { some: { OR: [{ accessHash: digest }, { refreshHash: digest }] } } } });
-        if (c) await runFinancial(c.userId, ({ tx }) => revoke(tx, c.id));
+        if (c) {
+            await runFinancial(c.userId, ({ tx }) => revoke(tx, c.id));
+            notify(c.userId);
+        }
         res.sendStatus(200);
     });
 }

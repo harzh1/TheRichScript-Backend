@@ -558,6 +558,8 @@ model AgentAction {
   decidedAt      DateTime?
   automaticSpend Decimal? @db.Decimal(19, 4)
 
+  @@index([createdAt])
+  @@index([requestId])
   @@unique([connectionId, requestId])
   @@index([connectionId, status, expiresAt])
   @@index([connectionId, decidedAt])
@@ -572,5 +574,14 @@ model AgentActivity {
   event        String
   createdAt    DateTime @default(now())
 
+  @@index([createdAt])
   @@index([connectionId, createdAt])
+}
+
+model ConnectWindow {
+  key       String   @id @db.Char(64)
+  count     Int
+  expiresAt DateTime @db.Timestamptz(6)
+
+  @@index([expiresAt])
 }

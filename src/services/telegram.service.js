@@ -1,19 +1,26 @@
 import { post, runFinancial } from './accounting.service.js';
 import { resolveCategoryId } from '../controllers/category.controller.js';
-import TelegramBot from 'node-telegram-bot-api';
+import { Bot } from 'node-telegram-bot-api';
 import { config } from '../config/config.js';
 import prisma from '../config/db.js';
 
 export const initTelegramBot = () => {
-    if (!config.telegramToken || config.telegramToken === 'YOUR_TELEGRAM_BOT_TOKEN') {
+    if (!config.telegramToken || /^your_telegram_(bot_)?token$/i.test(config.telegramToken)) {
         console.warn('⚠️ Telegram Token not configured. Bot is disabled.');
         return;
     }
 
-    const bot = new TelegramBot(config.telegramToken, { polling: true });
-    console.log('🤖 Telegram Bot initialized and polling...');
+    const bot = createTelegramBot(config.telegramToken);
+    bot.startPolling().catch(()=>console.error('[Telegram] Polling stopped'));
+    return bot;
+};
 
-    bot.onText(/(spent|earned)\s+(\d+)\s+(on|for|from)\s+(.+)/i, async (msg, match) => {
+export function createTelegramBot(token,options) {
+    const bot = new Bot(token,options);
+    bot.catch(()=>console.error('[Telegram] Update failed'));
+    bot.hears(/(spent|earned)\s+(\d+)\s+(on|for|from)\s+(.+)/i, async ({message:msg,match}) => {
+        if (!msg?.chat || !match) return;
+        const send = text => bot.api.sendMessage({chat_id:msg.chat.id,text});
         const chatId = msg.chat.id;
         const action = match[1].toLowerCase();
         const amount = match[2];
@@ -27,7 +34,7 @@ export const initTelegramBot = () => {
             });
             
             if (!user) {
-                return bot.sendMessage(chatId, "⚠️ Please link your Telegram account to the platform first.");
+                return send("⚠️ Please link your Telegram account to the platform first.");
             }
 
             // Find a default asset to attach the transaction to
@@ -36,7 +43,7 @@ export const initTelegramBot = () => {
             });
 
             if (!asset) {
-                return bot.sendMessage(chatId, "⚠️ Please create at least one Asset in FinSpace before logging transactions via Telegram.");
+                return send("⚠️ Please create at least one Asset in FinSpace before logging transactions via Telegram.");
             }
 
             await runFinancial(user.id, async ctx => {
@@ -44,10 +51,11 @@ export const initTelegramBot = () => {
                 return post(ctx, { assetId: asset.id, amount, type, categoryId, description });
             }, { key: 'telegram:' + chatId + ':' + msg.message_id, fingerprint: String(msg.message_id) });
 
-            bot.sendMessage(chatId, 'Logged ' + type + ' ' + amount + ' ' + asset.currency);
+            return send('Logged ' + type + ' ' + amount + ' ' + asset.currency);
         } catch (err) {
-            console.error('[Telegram Service Error]', err);
-            bot.sendMessage(chatId, "❌ Error logging transaction. Please try again later.");
+            console.error('[Telegram Service Error]', err.code || err.name);
+            return send("❌ Error logging transaction. Please try again later.");
         }
     });
-};
+    return bot;
+}

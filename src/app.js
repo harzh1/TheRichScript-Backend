@@ -1,3 +1,4 @@
+import { release } from './release.js';
 import referenceRoutes from './routes/reference.routes.js';
 import prisma from './config/db.js';
 import express from 'express';
@@ -41,6 +42,8 @@ app.use(cors({
 // Connect is opt-in. No new routes, tokens or database dependencies on existing installations.
 if (process.env.CONNECT_ORIGIN) {
     const { connectRouter } = await import('./connect/server.js');
+    const { connectReady } = await import('./connect/security.js');
+    app.locals.connectReady = connectReady;
     app.use(connectRouter(process.env.CONNECT_ORIGIN, JSON.parse(process.env.CONNECT_CLIENTS || '[]')));
 }
 
@@ -49,7 +52,9 @@ app.use(express.json());
 app.get('/api/ready', async (req, res) => {
     try {
         await prisma.journal.findFirst({ select: { id: true } });
-        res.json({ status: 'ready' });
+        if (app.locals.connectReady && !await app.locals.connectReady())
+            return res.status(503).json({status:'connect_migrations_pending'});
+        res.json({ status: 'ready', connect: Boolean(app.locals.connectReady), release });
     } catch {
         res.status(503).json({ status: 'unavailable' });
     }

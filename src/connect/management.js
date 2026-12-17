@@ -1,3 +1,4 @@
+import { notify, subscribe } from './changes.js';
 import express from 'express';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
@@ -25,7 +26,7 @@ const changes = async (userId,cfg) => {
         latest(writes),
         prisma.agentAction.count({where:{connectionId:{in:ids},status:'PENDING',expiresAt:{gt:new Date()}}})
     ]);
-    return {revision:(last?.id || '')+'-'+ids.length,postedRevision:posted?.id || '',pending};
+    return {revision:(last?.id || '')+'-'+ids.length+'-'+pending,supportsWait:true,postedRevision:posted?.id || '',pending};
 };
 
 export function management(cfg) {
@@ -33,21 +34,48 @@ export function management(cfg) {
     router.use(protect);
     const own = fn => async (req,res) => {
         const data = await runFinancial(req.user.userId, ctx => fn(ctx,req));
+        if (req.method !== 'GET') notify(req.user.userId);
         res.json({success:true,data});
     };
-    router.get('/changes',async (req,res) => res.json({success:true,data:await changes(req.user.userId,cfg)}));
+    router.get('/changes',async (req,res)=>{
+        const {userId} = req.user;
+        const since = z.string().min(1).max(96).optional().parse(req.query.since);
+        const subscription = since && subscribe(userId,res);
+        if (since && !subscription) return res.set('Retry-After','30').sendStatus(429);
+        try {
+            const data = await changes(userId,cfg);
+            if (!subscription || since !== data.revision) return res.json({success:true,data});
+            await subscription.ready;
+            if (res.destroyed) return;
+            let authorized = false;
+            await protect(req,res,()=>{ authorized = true; });
+            if (authorized) {
+                if (req.user.userId !== userId) return res.sendStatus(401);
+                res.json({success:true,data:await changes(userId,cfg)});
+            }
+        } finally { subscription?.close(); }
+    });
     router.get('/',own(async ({tx,userId}) => {
         const active = {userId,revokedAt:null,activatedAt:{not:null},expiresAt:{gt:new Date()}};
-        const grants = await tx.agentConnection.findMany({where:active,orderBy:{createdAt:'desc'}});
-        const connections = grants.filter(g=>allowed(cfg,g)).map(({id,clientName,scopes,activatedAt,expiresAt,policy}) =>
-            ({id,clientName,scopes,activatedAt,expiresAt,policy}));
+        const grants = await tx.agentConnection.findMany({where:active,orderBy:{createdAt:'desc'},
+            include:{events:{where:{event:{in:['READ','PENDING','AUTO_POSTED']}},orderBy:{createdAt:'desc'},take:1,select:{createdAt:true}}}});
+        const connections = grants.filter(g=>allowed(cfg,g)).map(({id,clientName,scopes,activatedAt,expiresAt,policy,events}) =>
+            ({id,clientName,scopes,activatedAt,expiresAt,policy,lastUsedAt:events[0]?.createdAt ?? null}));
         const pending = await tx.agentAction.findMany({where:{connectionId:{in:connections.map(c=>c.id)},
             status:'PENDING',expiresAt:{gt:new Date()}},orderBy:{createdAt:'desc'},
             select:{id:true,tool:true,connectionId:true,preview:true,expiresAt:true,fingerprint:true}});
         const history = await tx.agentActivity.findMany({where:{connection:{userId}},take:40,
             select:{connection:{select:{clientName:true}},tool:true,event:true,createdAt:true,actionId:true},
             orderBy:{createdAt:'desc'}});
-        return {connections,pending,history,permissions:scopes,resource:cfg.resource};
+        const entries = await tx.agentAction.findMany({
+            where:{connection:{userId},id:{in:history.map(h=>h.actionId).filter(Boolean)}},
+            select:{id:true,preview:true}
+        });
+        const amounts = new Map(entries.map(({id,preview})=>{
+            const [entry] = preview;
+            return [id,preview.length===1 && entry.amount && entry.currency ? entry.currency+' '+entry.amount : null];
+        }));
+        return {connections,pending,history:history.map(h=>({...h,amount:amounts.get(h.actionId)})),permissions:scopes,resource:cfg.resource};
     }));
     router.delete('/:id',own(async ({tx,userId},req) => {
         const c = await tx.agentConnection.findUnique({where:{id:z.uuid().parse(req.params.id),userId}});

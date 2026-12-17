@@ -11,7 +11,7 @@ const port = process.env.PORT || config.port || 8080;
 // Allow the host to swap out the legacy writer before taking the migration locks.
 async function start() {
     app.locals.startupStatus = 'schema_pending';
-    app.listen(port, '0.0.0.0');
+    app.listen(port, process.env.BIND_ADDRESS || '0.0.0.0');
     while (app.locals.startupStatus) {
         try {
             const [schema] = await prisma.$queryRaw`
@@ -36,6 +36,11 @@ async function start() {
     console.log('API ready on', port);
     if (process.env.TELEGRAM_BOT_TOKEN) initTelegramBot();
     if (process.env.EMBEDDED_CRON === 'true') {
+        if (process.env.CONNECT_ORIGIN) {
+            const { maintain } = await import('./scripts/connect-maintenance.js');
+            cron.schedule('15 3 * * *', () => maintain(prisma,Number(process.env.CONNECT_RETENTION_DAYS || 90))
+                .catch(error => console.error('Connect cleanup failed',error.code || error.name)),{timezone:'UTC'});
+        }
         cron.schedule('0 0 * * *', () => runAllCronJobs().catch(error => console.error('Cron failed', error.message)));
     }
 }

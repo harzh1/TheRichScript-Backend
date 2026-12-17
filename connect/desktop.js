@@ -1,5 +1,6 @@
 // Optional stdio bridge for local MCP hosts. No dependency on the backend's
-// environment, database, .env file or first-party JWT. Tokens live in memory.
+// environment, database, .env file or first-party JWT. Windows persistence is opt-in.
+import { sessionStore } from './session-store.js';
 import { contracts } from './contracts.js';
 import { createServer } from 'node:http';
 import { randomBytes, createHash } from 'node:crypto';
@@ -31,6 +32,8 @@ const initial = [connect,...configured.map(({descriptor}) => ({...descriptor,
     description:descriptor.description+' Requires sign-in via connect_richscript and owner permission.'
 }))];
 let session, renewing, listener, pending, opening, idleTimer, exchanging = false;
+const store = sessionStore(process.env.RICHSCRIPT_REMEMBER_PROFILE,[origin,client_id,port,[...permissions].sort()]);
+if (store) session = await store.exclusive(store.read);
 const changed = () => server.sendToolListChanged().catch(()=>{});
 const disconnect = () => {
     session = undefined;
@@ -39,16 +42,39 @@ const disconnect = () => {
 async function exchange(fields) {
     const res = await fetch(origin+'/oauth/token',{method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
         body:new URLSearchParams({client_id,resource,...fields})});
-    if (!res.ok) throw Error('Authorization failed');
+    if (!res.ok) {
+        if (res.status===400 && fields.grant_type==='refresh_token') {
+            disconnect();
+            await store?.clear();
+        }
+        throw Error('Authorization failed');
+    }
     const {access_token,refresh_token,expires_in} = await res.json();
     if (!access_token || !refresh_token || !Number.isFinite(expires_in)) throw Error('Invalid token response');
-    session = {access_token,refresh_token,renewAt:Date.now()+(expires_in-60)*1000};
+    const next = {access_token,refresh_token,renewAt:Date.now()+(expires_in-60)*1000,
+        family:fields.grant_type==='refresh_token' ? session.family : random()};
+    if(store) await store.write(next);
+    session = next;
 }
-async function remote(path,input) {
+async function renew(){
+    const refresh=async()=>{
+        if(store){
+            const latest=await store.read();
+            if(!latest || latest.family!==session.family){
+                disconnect();
+                throw Error('Saved login changed');
+            }
+            session=latest;
+        }
+        if(Date.now()>=session.renewAt)
+            await exchange({grant_type:'refresh_token',refresh_token:session.refresh_token});
+    };
+    return store ? store.exclusive(refresh) : refresh();
+}
+async function remote(path,input,retry=true) {
     if (!session) throw Error('Not connected');
     if (Date.now() >= session.renewAt) {
-        renewing ??= exchange({grant_type:'refresh_token',refresh_token:session.refresh_token})
-            .catch(err=>{ disconnect(); throw err; }).finally(()=>{renewing=undefined;});
+        renewing ??= renew().finally(()=>{renewing=undefined;});
         await renewing;
     }
     const current = session;
@@ -57,7 +83,20 @@ async function remote(path,input) {
         headers:{Authorization:'Bearer '+current.access_token,'Content-Type':'application/json'},
         method:input ? 'POST' : 'GET', body:input && JSON.stringify(input)
     });
-    if (response.status === 401 && session === current) disconnect();
+    if (response.status === 401 && session === current) {
+        let updated;
+        if(store) await store.exclusive(async()=>{
+            const latest=await store.read();
+            if(latest?.family!==current.family)return;
+            if(latest.access_token===current.access_token)await store.clear();
+            else updated=latest;
+        });
+        if(updated && retry){
+            session=updated;
+            return remote(path,input,false);
+        }
+        disconnect();
+    }
     return {ok:response.ok,body:await response.json()};
 }
 function stop() {
@@ -86,7 +125,8 @@ async function callback(req,res) {
     exchanging = true;
     try {
         if (params.has('error') || !params.has('code')) throw Error();
-        await exchange({grant_type:'authorization_code',code:params.get('code'),code_verifier,redirect_uri});
+        const authorize=()=>exchange({grant_type:'authorization_code',code:params.get('code'),code_verifier,redirect_uri});
+        await (store ? store.exclusive(authorize) : authorize());
         res.end('RichScript connected. Return to your agent.');
         void changed();
     } catch {

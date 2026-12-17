@@ -1,5 +1,6 @@
+import { notify } from './changes.js';
 import express from 'express';
-import { rateLimit } from 'express-rate-limit';
+import { throttle, connectReady, consume } from './security.js';
 import { z } from 'zod';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -30,13 +31,18 @@ const safeError = err => {
 };
 
 async function invoke(cfg, auth, name, args) {
+    const retry = await consume('agent',auth.grant.id,120);
+    requireValid(!retry,'Agent request limit reached',429);
     const def = catalog.get(name);
     if (!visible(auth.grant,def)) {
         await activity(prisma,auth.grant.id,def ? name : 'unknown','DENIED');
         throw new FinanceError('Tool unavailable or permission denied',403);
     }
     const input = def.schema.parse(args ?? {});
-    return runFinancial(auth.grant.userId, async ctx => {
+    if (!def.read) {
+        requireValid(!await consume('writes',auth.grant.id,40),'Agent proposal limit reached',429);
+    }
+    const result = await runFinancial(auth.grant.userId, async ctx => {
         const connection = await authenticate(ctx.tx,cfg,auth.digest);
         requireValid(connection && visible(connection,def),'Connection expired or permission revoked',403);
         ctx.connection = connection;
@@ -45,6 +51,8 @@ async function invoke(cfg, auth, name, args) {
         await activity(ctx.tx,connection.id,name,'READ');
         return { data };
     });
+    if (!def.read) notify(auth.grant.userId);
+    return result;
 }
 
 async function serveMcp(req,res,cfg) {
@@ -97,18 +105,14 @@ export function connectRouter(origin,clients) {
         '/.well-known/oauth-protected-resource','/api/connect'];
     router.use(paths,async (req,res,next) => {
         res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
-        // Block Connect alone until both migrations (including password revocation) are applied.
         if (!schemaReady) {
-            const [row] = await prisma.$queryRaw`SELECT EXISTS (
-                SELECT 1 FROM "_prisma_migrations" WHERE migration_name='20261217000200_connect_guardrails'
-                AND finished_at IS NOT NULL AND rolled_back_at IS NULL) AS ready`;
-            if (!row.ready) return res.status(503).json({success:false,error:'Connect migrations pending'});
+            if (!await connectReady()) return res.status(503).json({success:false,error:'Connect migrations pending'});
             schemaReady = true;
         }
         next();
     },express.json({limit:'48kb'}));
     // Management is exclusively authenticated with RichScript's first-party JWT.
-    router.use('/api/connect',rateLimit({windowMs:60000,limit:120,legacyHeaders:false}),management(cfg));
+    router.use('/api/connect',throttle('management',300),management(cfg));
     router.use(['/mcp','/oauth/token','/oauth/revoke'],(req,res,next) => {
         if (req.get('Origin') && req.get('Origin') !== cfg.origin) return res.sendStatus(403);
         next();
@@ -116,7 +120,7 @@ export function connectRouter(origin,clients) {
     oauthRoutes(router,cfg);
     const spec = openApi(cfg);
     router.get('/mcp/openapi.json',(_,res) => res.json(spec));
-    router.use('/mcp',rateLimit({windowMs:60000,limit:300,legacyHeaders:false}), async (req,res,next) => {
+    router.use('/mcp',throttle('mcp',600), async (req,res,next) => {
         const raw = /^Bearer ([\w-]{43})$/i.exec(req.get('Authorization') || '')?.[1];
         const digest = raw && hash(raw);
         const grant = digest && await authenticate(prisma,cfg,digest);

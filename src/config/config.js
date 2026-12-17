@@ -8,5 +8,5 @@ export const config = {
     jwtSecret: process.env.JWT_SECRET,
     jwtAccessExpiration: process.env.JWT_ACCESS_EXPIRATION || '7d',
     jwtRefreshExpirationDays: parseInt(process.env.JWT_REFRESH_EXPIRATION_DAYS || '30', 10),
-    telegramToken: process.env.TELEGRAM_TOKEN || 'YOUR_TELEGRAM_BOT_TOKEN',
+    telegramToken: process.env.TELEGRAM_TOKEN || process.env.TELEGRAM_BOT_TOKEN || 'YOUR_TELEGRAM_BOT_TOKEN',
 };

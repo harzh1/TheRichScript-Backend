@@ -49,6 +49,13 @@ export async function precision(tx, code, values) {
 async function review(ctx, tool, b) {
     const { tx, userId } = ctx;
     const rows = [];
+    const balances = new Map();
+    function movement(asset,amount,incoming) {
+        const before = balances.get(asset.id) ?? asset.value;
+        const after = incoming ? before.plus(amount) : before.minus(amount);
+        balances.set(asset.id,after);
+        return {before:before.toFixed(),after:after.toFixed()};
+    }
     for (const row of b.entries || [b]) {
         const item = { ...row };
         delete item.requestId;
@@ -61,12 +68,18 @@ async function review(ctx, tool, b) {
             const source = await account(ctx,row.assetId);
             requireValid(row.currency === source.currency, 'Account currency mismatch');
             item.account = source.name;
+            if (['record_income','record_expense','record_transfer','record_transactions_batch','record_receipt',
+                'record_debt','fund_goal'].includes(tool)) {
+                const incoming = tool==='record_income' || row.type==='INCOME' || row.type==='BORROWED';
+                item.balance = movement(source,row.amount,incoming);
+            }
         }
         const targetId = row.toAssetId || row.targetAssetId;
         if (targetId) {
             const target = await account(ctx,targetId);
             requireValid(target.id !== row.assetId && target.currency === row.currency,'Use two different same-currency accounts');
             item.destination = target.name;
+            if(tool==='record_transfer') item.destinationBalance = movement(target,row.amount,true);
         }
         if (tool === 'set_budget') {
             requireValid(row.currency === ctx.currency,'Reporting currency mismatch');
@@ -82,6 +95,8 @@ async function review(ctx, tool, b) {
             item.direction = ref.type || 'GOAL';
             item.holding = ref.targetAssetId ? (await account(ctx,ref.targetAssetId)).name : null;
             item.version = ref.updatedAt;
+            if(tool==='settle_debt') item.balance = movement(await account(ctx,row.assetId),row.amount,ref.type==='LENT');
+            if(ref.targetAssetId) item.destinationBalance = movement(await account(ctx,ref.targetAssetId),row.amount,true);
         }
         if (contracts[tool].scope === 'corrections:write') {
             const old = await tx.transaction.findUnique({ where:{id:row.id,userId,deletedAt:null},
@@ -128,6 +143,11 @@ export async function submit(ctx, tool, input) {
         requireValid(prior.fingerprint === digest,'Request ID already used for different data',409);
         return receipt(prior);
     }
+    // An agent can reconnect after a network failure. Never post the same intent twice,
+    // or return a previous grant's data to its replacement.
+    const previous = await tx.agentAction.findFirst({where:{requestId,connection:{userId:ctx.userId,clientId:c.clientId}},
+        select:{id:true}});
+    requireValid(!previous,'This request was submitted on an earlier connection. Check history before retrying.',409);
     const pending = {connectionId,status:'PENDING',expiresAt:{gt:new Date()}};
     requireValid(await tx.agentAction.count({where:pending}) < 25,'Too many pending requests',429);
     const preview = await review(ctx,tool,input);

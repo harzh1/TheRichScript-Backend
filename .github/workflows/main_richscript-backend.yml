@@ -1,71 +1,175 @@
-# Docs for the Azure Web Apps Deploy action: https://github.com/Azure/webapps-deploy
-# More GitHub Actions for Azure: https://github.com/Azure/actions
-
-name: Build and deploy Node.js app to Azure Web App - richscript-backend
-
+name: RichScript backend checks and release
 on:
+  pull_request:
   push:
-    branches:
-      - main
+    branches: [main, 'codex/richscript-connect']
   workflow_dispatch:
+    inputs:
+      target:
+        description: Release destination after successful checks
+        type: choice
+        options: [staging, production]
+        required: true
+        default: staging
+
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'richscript-release' || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: ledger
           POSTGRES_PASSWORD: local-test
           POSTGRES_DB: ledger_ci
-        ports:
-          - 5432:5432
+        ports: ['5432:5432']
         options: --health-cmd "pg_isready -U ledger -d ledger_ci" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       DATABASE_URL: postgresql://ledger:local-test@127.0.0.1:5432/ledger_ci
       DIRECT_URL: postgresql://ledger:local-test@127.0.0.1:5432/ledger_ci
       LEDGER_TEST_URL: postgresql://ledger:local-test@127.0.0.1:5432/ledger_ci
-    permissions:
-      contents: read #This is required for actions/checkout
-
+      JWT_SECRET: local-fixture-only-replaced-in-each-suite
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Node.js version
-        uses: actions/setup-node@v3
+      - uses: actions/setup-node@v4
         with:
-          node-version: '22.x'
-
-      - name: npm install, build, and test
+          node-version: '24'
+      - name: Verify dependencies, migrations, accounts and connector
         run: |
           npm ci
+          npm audit --omit=dev --audit-level=high
+          npm --prefix connect audit --omit=dev --audit-level=high
           npm run build
           npm run migrate
           npm test
           npm run reconcile
-
-      - name: Upload artifact for deployment job
-        uses: actions/upload-artifact@v4
+      - name: Rehearse backup and restore in the disposable service
+        env:
+          DB: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$DB" pg_dump -U ledger -Fc -f /tmp/ledger.dump ledger_ci
+          docker exec "$DB" createdb -U ledger ledger_restore
+          docker exec "$DB" pg_restore -U ledger --exit-on-error -d ledger_restore /tmp/ledger.dump
+          DATABASE_URL="${DATABASE_URL%/*}/ledger_restore" DIRECT_URL="${DIRECT_URL%/*}/ledger_restore" npm run reconcile
+      - name: Build a runtime-only artifact
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir runtime
+          cp -r src prisma package.json package-lock.json runtime/
+          tar --exclude='node_modules/.cache' -cf - node_modules | tar -xf - -C runtime
+          mkdir runtime/connect
+          cp connect/contracts.js runtime/connect/
+          printf "export const release = '%s';\n" "$GITHUB_SHA" > runtime/src/release.js
+          cd runtime
+          zip -qr ../api.zip .
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
         with:
-          name: node-app
-          path: .
+          name: api-${{ github.sha }}
+          path: api.zip
+          retention-days: 3
 
-  deploy:
+  staging:
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || (inputs.target == 'staging' && github.ref == 'refs/heads/codex/richscript-connect'))
+    needs: verify
+    environment: staging
     runs-on: ubuntu-latest
-    needs: build
-
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      APP: richscript-backend
+      GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      CONNECT_ORIGIN: ${{ vars.CONNECT_ORIGIN }}
+      EXPECTED_RELEASE: ${{ github.sha }}
     steps:
-      - name: Download artifact from build job
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: node-app
+          name: api-${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Verify isolated slot and migrate
+        env:
+          RELEASE_TARGET: staging
+          DATABASE_URL: ${{ secrets.MIGRATION_URL }}
+          DIRECT_URL: ${{ secrets.MIGRATION_URL }}
+          JWT_SECRET: check-only-no-runtime-tokens
+        run: |
+          unzip -q api.zip -d runtime
+          cd runtime
+          az webapp config appsettings list -g "$GROUP" -n "$APP" --slot staging -o json | node src/scripts/release-check.js
+          npm run migrate
+          npm run reconcile
+      - uses: azure/webapps-deploy@v3
+        with:
+          app-name: richscript-backend
+          slot-name: staging
+          package: api.zip
+      - run: node runtime/src/scripts/connect-smoke.js
 
-      - name: 'Deploy to Azure Web App'
-        id: deploy-to-webapp
-        uses: azure/webapps-deploy@v3
+  production:
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'production' && github.ref == 'refs/heads/main'
+    needs: staging
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      APP: richscript-backend
+      GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      CONNECT_ORIGIN: ${{ vars.CONNECT_ORIGIN }}
+      EXPECTED_RELEASE: ${{ github.sha }}
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          app-name: 'richscript-backend'
-          slot-name: 'Production'
-          package: .
-          publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_7C9973F47AE6406E9AB420DF1A73EC00 }}
+          name: api-${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Recheck staged revision and production approval before migrations
+        env:
+          RELEASE_TARGET: production
+          APPROVED_SHA: ${{ vars.APPROVED_SHA }}
+          RECOVERY_POINT: ${{ vars.RECOVERY_POINT }}
+          STAGING_ORIGIN: ${{ vars.STAGING_ORIGIN }}
+          DATABASE_URL: ${{ secrets.MIGRATION_URL }}
+          DIRECT_URL: ${{ secrets.MIGRATION_URL }}
+          JWT_SECRET: check-only-no-runtime-tokens
+        run: |
+          unzip -q api.zip -d runtime
+          cd runtime
+          test "$STAGING_ORIGIN" != "$CONNECT_ORIGIN"
+          CONNECT_ORIGIN="$STAGING_ORIGIN" node src/scripts/connect-smoke.js
+          az webapp config appsettings list -g "$GROUP" -n "$APP" -o json | node src/scripts/release-check.js
+          npm run migrate
+          npm run reconcile
+      - name: Promote and reverse the swap on failed verification
+        run: |
+          swap() { az webapp deployment slot swap -g "$GROUP" -n "$APP" --slot staging --target-slot production --output none; }
+          swap
+          if ! node runtime/src/scripts/connect-smoke.js; then
+            swap
+            echo "::error::Verification failed. Reversed slot swap. Verify the previous release and retained database migrations."
+            exit 1
+          fi
