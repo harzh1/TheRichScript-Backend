@@ -29,6 +29,20 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
     await new Promise(resolve => server.once('listening',resolve));
     const base = 'http://127.0.0.1:'+server.address().port;
     t.after(async () => {server.close(); await db.$disconnect();});
+    await t.test('all five Connect tables are private and readiness checks their protection',async ()=>{
+        const {connectReady} = await import('../src/connect/security.js');
+        assert.equal(await connectReady(),true);
+        const tables = await db.$queryRaw`
+            SELECT c.relname FROM pg_class c
+            WHERE c.relnamespace='public'::regnamespace AND c.relrowsecurity
+              AND c.relname IN ('AgentConnection','AgentToken','AgentAction','AgentActivity','ConnectWindow')
+              AND NOT EXISTS (SELECT FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+                  WHERE a.grantee=0 OR a.grantee IN (SELECT oid FROM pg_roles WHERE rolname IN ('anon','authenticated')))`;
+        assert.equal(tables.length,5);
+        const ready = await (await fetch(base+'/api/ready')).json();
+        assert.equal(ready.connect,true);
+        assert.equal(ready.status,'ready');
+    });
     await t.test('Connect disabled keeps the existing API and hides all Connect endpoints',async () => {
         process.env.CONNECT_ORIGIN = '';
         const {default:disabled} = await import('../src/app.js?connect_off');

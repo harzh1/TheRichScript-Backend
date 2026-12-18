@@ -45,9 +45,13 @@ export const throttle = (group,limit,identify=clientKey,seconds=60) => async (re
 export async function connectReady() {
     const [row] = await prisma.$queryRaw`
         SELECT EXISTS (SELECT 1 FROM "_prisma_migrations"
-          WHERE migration_name='20261218000200_connect_dedup'
+          WHERE migration_name='20261218000300_connect_private'
             AND finished_at IS NOT NULL AND rolled_back_at IS NULL)
-        AND to_regclass('"ConnectWindow"') IS NOT NULL
+        AND (SELECT count(*)=5 FROM pg_class t
+            WHERE t.relnamespace='public'::regnamespace AND t.relrowsecurity
+            AND t.relname IN ('AgentConnection','AgentToken','AgentAction','AgentActivity','ConnectWindow')
+            AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname IN ('anon','authenticated')
+                AND has_table_privilege(r.oid,t.oid,'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')))
         AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='revoke_richscript_connections'
             AND tgrelid='"User"'::regclass AND tgenabled IN ('O','A')) AS ready`;
     return row.ready;

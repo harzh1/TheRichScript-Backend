@@ -52,7 +52,7 @@ try {
     const applied = new Set(migrations.map(row=>row.migration_name));
     const known = (await readdir('prisma/migrations',{withFileTypes:true})).filter(i=>i.isDirectory()).map(i=>i.name);
     const approved = ['20261217000100_richscript_connect','20261217000200_connect_guardrails',
-        '20261218000100_connect_limits','20261218000200_connect_dedup'];
+        '20261218000100_connect_limits','20261218000200_connect_dedup','20261218000300_connect_private'];
     check(migrations.every(row=>row.finished_at && known.includes(row.migration_name)) &&
         known.every(name=>applied.has(name)||approved.includes(name)),'Unexpected, failed or unrelated migration');
     console.log('Release prerequisites verified for '+env);
