@@ -5,7 +5,7 @@ import {authenticated} from '../middlewares/auth.middleware.js';
 import {throttle} from '../connect/security.js';
 import {scopes,revoke} from '../connect/oauth.js';
 import {dynamicIdentity} from '../connect/registration.js';
-import {digest,unlock} from './security.js';
+import {changePassword,digest,unlock} from './security.js';
 
 const router=express.Router();
 router.use((req,res,next)=>{
@@ -27,6 +27,11 @@ router.use(async(req,res,next)=>{
     if(!token || !await db.adminSession.findFirst({where:{digest:digest(token+req.get("Authorization")),userId:req.user.userId,
         expires:{gt:new Date()}}}))return res.sendStatus(403);
     next();
+});
+router.post('/password',throttle('admin-password',5,req=>req.user.userId,300),async(req,res)=>{
+    const session=digest(req.get('X-Admin-Session')+req.get('Authorization'));
+    const changed=await changePassword(req.user.userId,session,req.body);
+    res.sendStatus(changed?204:400);
 });
 router.post('/lock',async(req,res)=>{
     await db.adminSession.deleteMany({where:{digest:digest(req.get('X-Admin-Session')+req.get('Authorization'))}});

@@ -42,6 +42,7 @@ test('Admin provisioning, MFA, callback review and access controls',{skip:!proce
     const proof={password:input.password,code:otp.generate()};
     const session=(await (await call('admin/unlock',token,null,proof)).json()).token;
     assert.ok(session);
+    assert.equal((await call('admin/password',normal.accessToken,session,{})).status,403);
     assert.equal((await call('admin/unlock',token,null,proof)).status,403);
     assert.equal((await call('admin/overview',normal.accessToken,session)).status,403);
     assert.equal((await call('admin/overview',token,session)).status,200);
@@ -127,6 +128,24 @@ test('Admin provisioning, MFA, callback review and access controls',{skip:!proce
     assert.deepEqual(await list('audit?search=admin%20center&offset=20'),[]);
     assert.deepEqual(await list('audit?search=%25%25%25'),[]);
     assert.equal((await call('admin/audit?search='+'a'.repeat(129),token,session)).status,400);
-    assert.equal((await call('admin/lock',token,session,{})).status,204);
-    assert.equal((await call('admin/overview',token,session)).status,403);
+    const update={currentPassword:input.password,newPassword:randomUUID(),code:proof.code};
+    assert.equal((await call('admin/password',normal.accessToken,session,update)).status,401);
+    assert.equal((await call('admin/password',token,null,update)).status,403);
+    assert.equal((await call('admin/password',token,session,update)).status,400);
+    update.code=otp.generate({timestamp:Date.now()+30000});
+    assert.equal((await call('admin/password',token,session,{...update,currentPassword:'wrong'})).status,400);
+    assert.equal((await call('admin/password',token,session,{...update,newPassword:'short'})).status,400);
+    assert.equal((await call('admin/password',token,session,update)).status,204);
+    assert.equal((await call('admin/overview',token,session)).status,401);
+    assert.equal(await db.adminSession.count({where:{userId:admin}}),0);
+    assert.equal(await db.refreshToken.count({where:{userId:admin}}),0);
+    assert.equal((await call('auth/login',null,null,input)).status,401);
+    const renewed=await call('auth/login',null,null,{...input,password:update.newPassword});
+    assert.equal(renewed.status,200);
+    const renewedToken=(await renewed.json()).accessToken;
+    // Simulate the next authenticator interval in the isolated fixture.
+    await db.adminCredential.update({where:{userId:admin},data:{counter:0n}});
+    const fresh=(await (await call('admin/unlock',renewedToken,null,{password:update.newPassword,code:otp.generate()})).json()).token;
+    assert.equal((await call('admin/lock',renewedToken,fresh,{})).status,204);
+    assert.equal((await call('admin/overview',renewedToken,fresh)).status,403);
 });

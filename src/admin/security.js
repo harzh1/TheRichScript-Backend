@@ -28,9 +28,31 @@ function step(otp,token){
     const delta=otp.validate({token,timestamp,window:1});
     return delta===null ? -1n : BigInt(Math.floor(timestamp/30000)+delta);
 }
+const adminPassword=z.string().min(14).refine(s=>Buffer.byteLength(s)<=72);
+export async function changePassword(id,sessionDigest,input){
+    const {currentPassword,newPassword,code}=z.strictObject({
+        currentPassword:z.string().min(1).max(128),newPassword:adminPassword,code:z.string().regex(/^\d{6}$/)
+    }).parse(input);
+    const c=await db.adminCredential.findUnique({where:{userId:id},include:{user:true}});
+    if(!c || currentPassword===newPassword || !await bcrypt.compare(currentPassword,c.user.passwordHash))return false;
+    const counter=step(authenticator(c.user.email,open(id,c.secret)),code);
+    if(counter<=c.counter)return false;
+    const passwordHash=await bcrypt.hash(newPassword,12);
+    return db.$transaction(async tx=>{
+        const session=await tx.adminSession.deleteMany({where:{userId:id,digest:sessionDigest,expires:{gt:new Date()}}});
+        if(!session.count)return false;
+        await tx.adminCredential.update({where:{userId:id,counter:{lt:counter}},data:{counter}});
+        await tx.user.update({where:{id,role:'ADMIN',isActive:true,deletedAt:null,passwordHash:c.user.passwordHash},
+            data:{passwordHash,authVersion:{increment:1}}});
+        await tx.adminSession.deleteMany({where:{userId:id}});
+        await tx.refreshToken.deleteMany({where:{userId:id}});
+        await tx.adminAudit.create({data:{actor:id,action:'CHANGE_PASSWORD',target:'Admin Center'}});
+        return true;
+    });
+}
 export async function provision(input,otp,code){
     const {email,firstName,lastName,password}=z.strictObject({email:z.email(),firstName:z.string().trim().min(1).max(80),
-        lastName:z.string().trim().max(80),password:z.string().min(14).refine(s=>Buffer.byteLength(s)<=72)}).parse(input);
+        lastName:z.string().trim().max(80),password:adminPassword}).parse(input);
     const counter=step(otp,code);
     if(counter<0n) throw Error('Invalid code');
     const passwordHash=await bcrypt.hash(password,12);
