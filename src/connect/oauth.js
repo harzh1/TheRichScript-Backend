@@ -1,3 +1,4 @@
+import { dynamicIdentity, registrationRoutes, resolveClient } from './registration.js';
 import { notify } from './changes.js';
 import { randomBytes, createHash, createHmac } from 'node:crypto';
 import express from 'express';
@@ -29,25 +30,28 @@ const validUrl = (s, callback = false) => {
             url.protocol === 'http:' && url.hostname === '127.0.0.1'));
 };
 
-// Public PKCE clients must be provisioned explicitly. Never fetch a client-supplied URL.
 export function settings(origin, registrations) {
     if (!validUrl(origin) || origin !== new URL(origin).origin) throw Error('Invalid CONNECT_ORIGIN');
+    const discovery = process.env.CONNECT_DISCOVERY === 'true' ||
+        (process.env.RICHSCRIPT_ENV === 'staging' && process.env.CONNECT_DISCOVERY !== 'false');
     const clients = z.array(z.strictObject({
         id: z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/),
         name: z.string().trim().min(1).regex(/^[A-Za-z0-9 ._-]{1,64}$/),
         redirects: z.array(z.string().url().refine(s => validUrl(s,true))).min(1)
-    })).min(1).parse(registrations);
+    })).min(discovery ? 0 : 1).parse(registrations);
     if (process.env.NODE_ENV === 'production' && Buffer.byteLength(process.env.JWT_SECRET || '') < 32)
         throw Error('Production Connect requires a strong JWT_SECRET of at least 32 bytes');
     const byId = new Map(clients.map(c => [c.id, c]));
     if (byId.size !== clients.length) throw Error('Duplicate Connect client');
-    return { origin, resource: origin + '/mcp', clients: byId };
+    if (discovery && Buffer.byteLength(process.env.JWT_SECRET || '') < 32) throw Error('Discovery requires a strong JWT_SECRET');
+    return { origin, resource: origin + '/mcp', clients: byId, discovery };
 }
 
 export function allowed(cfg, grant) {
-    return grant && !grant.revokedAt && grant.expiresAt > new Date() &&
-        grant.resource === cfg.resource && cfg.clients.get(grant.clientId)?.name === grant.clientName &&
-        cfg.clients.get(grant.clientId)?.redirects.includes(grant.redirectUri);
+    if (!grant || grant.revokedAt || grant.expiresAt <= new Date() || grant.resource !== cfg.resource) return false;
+    const client = cfg.clients.get(grant.clientId) ?? dynamicIdentity(cfg,grant.clientId,grant.redirectUri);
+    return client?.name === grant.clientName && client.redirects.includes(grant.redirectUri) &&
+        (!client.unverified || (!grant.policy && grant.scopes.every(s=>Object.hasOwn(scopes,s) && s.endsWith(':read'))));
 }
 
 export async function revoke(tx, id) {
@@ -141,13 +145,16 @@ function page(title,body) {
 function consentPage(client,requested,csrf) {
     const group=(write,title)=>{
         const fields=requested.filter(s=>s.endsWith(write ? ':write' : ':read')).map(s=>
-            `<label><input type="checkbox" name="permission" value="${s}" ${write?'':'checked'}>${scopes[s]}</label>`).join('');
+            `<label><input type="checkbox" name="permission" value="${s}" ${write || client.unverified ? '' : 'checked'}>${scopes[s]}</label>`).join('');
         return fields ? `<fieldset><legend>${title}</legend>${fields}</fieldset>` : '';
     };
-    return page('Connect '+client.name+'?',`<p>Access lasts 30 days. You can disconnect in Settings → Connected apps. This app may keep data you share.</p>
+    const notice = client.unverified
+        ? '<p role="alert"><b>Unverified app · Read only</b><br>Only continue if you recognize this domain. Select the information you want to share. No changes are allowed.</p>'
+        : '<p>Registered by RichScript</p>';
+    return page('Connect '+client.name+'?',`${notice}<p>Access lasts 30 days. You can disconnect in Settings → Connected apps. This app may keep data you share.</p>
     <form method="post"><input type="hidden" name="csrf" value="${csrf}">
     ${group(false,'View your data')}${group(true,'Propose changes')}
-    <p>Review changes in RichScript before they are recorded. Automatic expense recording is off by default.</p>
+    ${requested.some(s=>s.endsWith(':write')) ? '<p>Review changes in RichScript before they are recorded. Automatic expense recording is off by default.</p>' : ''}
     <label>Email<input type="email" autocomplete="username" name="email" required></label>
     <label>Password<input type="password" autocomplete="current-password" name="password" required></label>
     <button name="decision" value="allow">Sign in and allow</button>
@@ -155,13 +162,14 @@ function consentPage(client,requested,csrf) {
 }
 
 export function oauthRoutes(router, cfg) {
-    const { origin, resource, clients } = cfg;
+    const { origin, resource } = cfg;
     const dummyHash = bcrypt.hash(random(), 10);
     const metadata = { resource, authorization_servers: [origin], scopes_supported: Object.keys(scopes),
         bearer_methods_supported: ['header'], resource_name: 'RichScript Connect' };
     router.get(['/.well-known/oauth-protected-resource/mcp','/.well-known/oauth-protected-resource'],
         (_, res) => res.json(metadata));
     router.get('/.well-known/oauth-authorization-server', (_, res) => res.json({
+        ...(cfg.discovery ? {registration_endpoint:origin+'/oauth/register',client_id_metadata_document_supported:true} : {}),
         issuer: origin, authorization_endpoint: origin + '/oauth/authorize', token_endpoint: origin + '/oauth/token',
         revocation_endpoint: origin + '/oauth/revoke', response_types_supported: ['code'],
         grant_types_supported: ['authorization_code','refresh_token'], scopes_supported: Object.keys(scopes),
@@ -169,19 +177,23 @@ export function oauthRoutes(router, cfg) {
     }));
     router.use('/oauth', express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 24 }),
         throttle('oauth',100));
+    registrationRoutes(router,cfg,scopes);
     router.post('/oauth/authorize', throttle('consent',24),
         throttle('login',12,req=>String(req.body?.email||'').trim().toLowerCase()));
     router.all('/oauth/authorize', async (req, res) => {
         res.set({ 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
             'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
         const q = request.parse(req.query);
-        const client = clients.get(q.client_id);
-        const requested = [...new Set(q.scope.split(' ').filter(Boolean))];
-        requireValid(client?.redirects.includes(q.redirect_uri) && q.resource === resource &&
-            requested.length && requested.every(k => Object.hasOwn(scopes, k)), 'Invalid authorization request');
+        requireValid(q.resource === resource && q.client_id.length<=1024, 'Invalid authorization request');
+        const client = await resolveClient(cfg,q.client_id,q.redirect_uri);
+        requireValid(client?.redirects.includes(q.redirect_uri), 'Unknown client or callback');
+        const supplied = [...new Set(q.scope.split(' ').filter(Boolean))];
+        requireValid(supplied.every(k=>Object.hasOwn(scopes,k)), 'Invalid authorization request');
+        const requested = supplied.filter(k=>!client.unverified || k.endsWith(':read'));
+        requireValid(requested.length>0,'No supported permissions requested');
         const secure = origin.startsWith('https:');
         const cookie = (secure ? '__Host-rsconsent-' : 'rsconsent-') + hash(JSON.stringify(q)).slice(0,20);
-        const bind = nonce => createHmac('sha256', nonce).update(JSON.stringify(q)).digest('base64url');
+        const bind = nonce => createHmac('sha256', nonce).update(JSON.stringify([q,client.name,requested])).digest('base64url');
         if (req.method === 'GET') {
             // A no-referrer document makes native HTML form POSTs send Origin: null.
             // Send only the origin, never OAuth parameters. Keep no-referrer on redirects.

@@ -12,7 +12,7 @@ import prisma from '../config/db.js';
 const changes = async (userId,cfg) => {
     const active = await prisma.agentConnection.findMany({
         where:{userId,revokedAt:null,activatedAt:{not:null},expiresAt:{gt:new Date()}},
-        select:{id:true,clientId:true,clientName:true,redirectUri:true,resource:true,expiresAt:true}
+        select:{id:true,clientId:true,clientName:true,redirectUri:true,resource:true,expiresAt:true,scopes:true,policy:true}
     });
     const ids = active.filter(c => allowed(cfg,c)).map(c=>c.id);
     const latest = events => prisma.agentActivity.findFirst({
@@ -59,8 +59,8 @@ export function management(cfg) {
         const active = {userId,revokedAt:null,activatedAt:{not:null},expiresAt:{gt:new Date()}};
         const grants = await tx.agentConnection.findMany({where:active,orderBy:{createdAt:'desc'},
             include:{events:{where:{event:{in:['READ','PENDING','AUTO_POSTED']}},orderBy:{createdAt:'desc'},take:1,select:{createdAt:true}}}});
-        const connections = grants.filter(g=>allowed(cfg,g)).map(({id,clientName,scopes,activatedAt,expiresAt,policy,events}) =>
-            ({id,clientName,scopes,activatedAt,expiresAt,policy,lastUsedAt:events[0]?.createdAt ?? null}));
+        const connections = grants.filter(g=>allowed(cfg,g)).map(({id,clientId,clientName,scopes,activatedAt,expiresAt,policy,events}) =>
+            ({id,clientName,registered:cfg.clients.has(clientId),scopes,activatedAt,expiresAt,policy,lastUsedAt:events[0]?.createdAt ?? null}));
         const pending = await tx.agentAction.findMany({where:{connectionId:{in:connections.map(c=>c.id)},
             status:'PENDING',expiresAt:{gt:new Date()}},orderBy:{createdAt:'desc'},
             select:{id:true,tool:true,connectionId:true,preview:true,expiresAt:true,fingerprint:true}});

@@ -113,7 +113,7 @@ export function connectRouter(origin,clients) {
     },express.json({limit:'48kb'}));
     // Management is exclusively authenticated with RichScript's first-party JWT.
     router.use('/api/connect',throttle('management',300),management(cfg));
-    router.use(['/mcp','/oauth/token','/oauth/revoke'],(req,res,next) => {
+    router.use(['/mcp','/oauth/token','/oauth/revoke','/oauth/register'],(req,res,next) => {
         if (req.get('Origin') && req.get('Origin') !== cfg.origin) return res.sendStatus(403);
         next();
     });
