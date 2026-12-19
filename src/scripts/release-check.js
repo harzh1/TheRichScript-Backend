@@ -33,6 +33,8 @@ try {
     if (env==='staging') check(!slot.TELEGRAM_BOT_TOKEN?.value && !slot.TELEGRAM_TOKEN?.value &&
         slot.EMBEDDED_CRON?.value!=='true','Staging background integrations must be off');
     check(slot.RICHSCRIPT_ENV.value===env && slot.NODE_ENV?.value==='production','Unexpected runtime environment');
+    check(slot.ADMIN_MFA_KEY?.slotSetting && /^[a-f0-9]{64}$/i.test(slot.ADMIN_MFA_KEY.value) &&
+        slot.ADMIN_MFA_KEY.value.toLowerCase()!==slot.JWT_SECRET.value.toLowerCase(),'Missing independent admin MFA key');
     check(slot.CONNECT_ORIGIN.value===process.env.CONNECT_ORIGIN && process.env.CONNECT_ORIGIN.startsWith('https://'),
         'Origin mismatch');
     check(!slot.JWT_SECRET.value.startsWith('@Microsoft.KeyVault(') &&
@@ -52,7 +54,8 @@ try {
     const applied = new Set(migrations.map(row=>row.migration_name));
     const known = (await readdir('prisma/migrations',{withFileTypes:true})).filter(i=>i.isDirectory()).map(i=>i.name);
     const approved = ['20261217000100_richscript_connect','20261217000200_connect_guardrails',
-        '20261218000100_connect_limits','20261218000200_connect_dedup','20261218000300_connect_private'];
+        '20261218000100_connect_limits','20261218000200_connect_dedup','20261218000300_connect_private',
+        '20261220000100_admin','20261220000200_auth_version','20261220000300_connect_control'];
     check(migrations.every(row=>row.finished_at && known.includes(row.migration_name)) &&
         known.every(name=>applied.has(name)||approved.includes(name)),'Unexpected, failed or unrelated migration');
     console.log('Release prerequisites verified for '+env);
