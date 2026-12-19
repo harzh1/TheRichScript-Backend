@@ -68,6 +68,8 @@ app.get('/api/health', (req, res) => {
     res.json({ status: 'healthy', uptime: process.uptime() });
 });
 
+import adminRoutes from './admin/routes.js';
+app.use('/api/admin', adminRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/assets', assetRoutes);
 app.use('/api/transactions', transactionRoutes);

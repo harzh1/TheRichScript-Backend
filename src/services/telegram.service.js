@@ -30,7 +30,7 @@ export function createTelegramBot(token,options) {
 
         try {
             const user = await prisma.user.findFirst({ 
-                where: { telegramChatId: chatId.toString() } 
+                where: { telegramChatId: chatId.toString(), isActive: true, deletedAt: null, role: "USER" }
             });
             
             if (!user) {

@@ -59,7 +59,7 @@ test('RichScript Connect end to end', { skip: !process.env.LEDGER_TEST_URL }, as
     const create = async () => db.user.create({data:{email:randomUUID()+'@example.invalid',
         firstName:'Connect',passwordHash:await bcrypt.hash(password,4),currency:'INR'}});
     const owner = await create(), other = await create();
-    const token = user => jwt.sign({userId:user.id},process.env.JWT_SECRET);
+    const token = user => jwt.sign({userId:user.id},process.env.JWT_SECRET,{expiresIn:'5m'});
     const api = async (path,body,auth=token(owner),method=body?'POST':'GET',status=200) => {
         const r = await fetch(base+path,{method,headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},
             body:JSON.stringify(body)});

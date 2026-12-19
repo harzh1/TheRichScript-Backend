@@ -11,7 +11,20 @@ datasource db {
 
 // â”€â”€â”€ User â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+enum AccountRole {
+  USER
+  ADMIN
+}
+
+model ConnectControl {
+  id Int @id
+  paused Boolean @default(false)
+}
+
 model User {
+  authVersion Int @default(0)
+  role AccountRole @default(USER)
+  adminCredential AdminCredential?
   currencyInfo    Currency  @relation("UserCurrency", fields: [currency], references: [code], onDelete: Restrict, onUpdate: Restrict)
   countryInfo     Country   @relation(fields: [country], references: [code], onDelete: Restrict, onUpdate: Restrict)
   id              String    @id @default(uuid())
@@ -508,6 +521,7 @@ model CountryCurrency {
 // OAuth public clients are pinned in deployment configuration. A grant never
 // authenticates the first-party API. Secret material is stored as SHA-256 only.
 model AgentConnection {
+  verifiedCallback Boolean @default(false)
   id           String @id @default(uuid())
   userId       String
   user         User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -584,4 +598,32 @@ model ConnectWindow {
   expiresAt DateTime @db.Timestamptz(6)
 
   @@index([expiresAt])
+}
+
+model AdminCredential {
+  userId String @id
+  user User @relation(fields:[userId],references:[id], onDelete:Restrict, onUpdate:NoAction)
+  secret String
+  counter BigInt
+  sessions AdminSession[]
+}
+model AdminSession {
+  digest String @id
+  userId String
+  credential AdminCredential @relation(fields:[userId],references:[userId],onUpdate:NoAction)
+  expires DateTime @db.Timestamptz
+}
+model AdminAudit {
+  id BigInt @id @default(autoincrement())
+  actor String
+  action String
+  target String
+  created DateTime @default(now()) @db.Timestamptz
+}
+model ClientReview {
+  callback String @id
+  status String
+  scopes String[]
+  evidence String
+  updated DateTime @default(now()) @db.Timestamptz
 }

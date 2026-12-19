@@ -31,7 +31,7 @@ test('PostgreSQL accounting API', { skip: !process.env.LEDGER_TEST_URL }, async 
     const userId = await createUser();
     const other = await createUser();
     async function api(path, body, method = 'POST', key, owner = userId) {
-        const headers = { Authorization: 'Bearer ' + jwt.sign({ userId: owner }, process.env.JWT_SECRET),
+        const headers = { Authorization: 'Bearer ' + jwt.sign({ userId: owner }, process.env.JWT_SECRET, { expiresIn: '5m' }),
             'Content-Type': 'application/json' };
         if (key) headers['Idempotency-Key'] = key;
         const r = await fetch('http://127.0.0.1:' + server.address().port + '/api/' + path,

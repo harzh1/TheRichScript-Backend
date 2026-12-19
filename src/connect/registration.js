@@ -4,6 +4,7 @@ import { Resolver } from 'node:dns/promises';
 import { get } from 'node:https';
 import { z } from 'zod';
 import { config } from '../config/config.js';
+import db from '../config/db.js';
 import { throttle } from './security.js';
 
 const blocked = new BlockList();
@@ -114,12 +115,15 @@ export async function resolveClient(cfg,id,redirect,load=fetchDocument) {
 export function registrationRoutes(router,cfg,scopes) {
     if (!cfg.discovery) return;
     router.post('/oauth/register',throttle('registration',12),throttle('registration-global',120,()=>cfg.origin),
-        (req,res)=>{
+        async (req,res)=>{
             const registration=register(cfg.origin,req.body);
             if (!registration || registration.redirect_uris.some(uri=>new URL(uri).origin===cfg.origin))
                 return res.status(400).json({error:'invalid_client_metadata'});
-            const reads=Object.keys(scopes).filter(k=>k.endsWith(':read'));
-            res.status(201).json({...registration,scope:reads.join(' ')});
+            const policies=await db.clientReview.findMany({where:{callback:{in:registration.redirect_uris}}});
+            if(policies.some(p=>p.status==='BLOCKED')) return res.status(400).json({error:'invalid_redirect_uri'});
+            const granted=registration.redirect_uris.length===1 && policies[0]?.status==='VERIFIED'
+                ? policies[0].scopes : Object.keys(scopes).filter(k=>k.endsWith(':read'));
+            res.status(201).json({...registration,scope:granted.join(' ')});
         });
     router.all('/oauth/authorize',(req,res,next)=>{
         if (typeof req.query.client_id!=='string' || !endpoint(req.query.client_id,true)) return next();

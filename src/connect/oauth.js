@@ -51,7 +51,7 @@ export function allowed(cfg, grant) {
     if (!grant || grant.revokedAt || grant.expiresAt <= new Date() || grant.resource !== cfg.resource) return false;
     const client = cfg.clients.get(grant.clientId) ?? dynamicIdentity(cfg,grant.clientId,grant.redirectUri);
     return client?.name === grant.clientName && client.redirects.includes(grant.redirectUri) &&
-        (!client.unverified || (!grant.policy && grant.scopes.every(s=>Object.hasOwn(scopes,s) && s.endsWith(':read'))));
+        (!client.unverified || (!grant.policy && ((grant.verifiedCallback && grant.clientId.startsWith('rs1.')) || grant.scopes.every(s=>Object.hasOwn(scopes,s) && s.endsWith(':read')))));
 }
 
 export async function revoke(tx, id) {
@@ -150,7 +150,7 @@ function consentPage(client,requested,csrf) {
     };
     const notice = client.unverified
         ? '<p role="alert"><b>Unverified app · Read only</b><br>Only continue if you recognize this domain. Select the information you want to share. No changes are allowed.</p>'
-        : '<p>Registered by RichScript</p>';
+        : client.verifiedCallback ? '<p>Callback reviewed by RichScript. Each change requires your approval.</p>' : '<p>Registered by RichScript</p>';
     return page('Connect '+client.name+'?',`${notice}<p>Access lasts 30 days. You can disconnect in Settings → Connected apps. This app may keep data you share.</p>
     <form method="post"><input type="hidden" name="csrf" value="${csrf}">
     ${group(false,'View your data')}${group(true,'Propose changes')}
@@ -187,13 +187,19 @@ export function oauthRoutes(router, cfg) {
         requireValid(q.resource === resource && q.client_id.length<=1024, 'Invalid authorization request');
         const client = await resolveClient(cfg,q.client_id,q.redirect_uri);
         requireValid(client?.redirects.includes(q.redirect_uri), 'Unknown client or callback');
+        const policy = client.unverified && !client.doc ? await prisma.clientReview.findUnique({where:{callback:q.redirect_uri}}) : null;
+        requireValid(policy?.status!=='BLOCKED','Client blocked',403);
+        if(policy?.status==='VERIFIED'){
+            client.unverified=false;
+            client.verifiedCallback=true;
+        }
         const supplied = [...new Set(q.scope.split(' ').filter(Boolean))];
         requireValid(supplied.every(k=>Object.hasOwn(scopes,k)), 'Invalid authorization request');
-        const requested = supplied.filter(k=>!client.unverified || k.endsWith(':read'));
+        const requested = supplied.filter(k=>client.verifiedCallback ? policy.scopes.includes(k) : !client.unverified || k.endsWith(':read'));
         requireValid(requested.length>0,'No supported permissions requested');
         const secure = origin.startsWith('https:');
         const cookie = (secure ? '__Host-rsconsent-' : 'rsconsent-') + hash(JSON.stringify(q)).slice(0,20);
-        const bind = nonce => createHmac('sha256', nonce).update(JSON.stringify([q,client.name,requested])).digest('base64url');
+        const bind = nonce => createHmac('sha256', nonce).update(JSON.stringify([q,client.name,requested,policy?.updated])).digest('base64url');
         if (req.method === 'GET') {
             // A no-referrer document makes native HTML form POSTs send Origin: null.
             // Send only the origin, never OAuth parameters. Keep no-referrer on redirects.
@@ -220,13 +226,17 @@ export function oauthRoutes(router, cfg) {
             const password = z.string().min(1).max(256).parse(b.password);
             const user = await prisma.user.findUnique({ where: { email } });
             const matches = await bcrypt.compare(password, user?.passwordHash || await dummyHash);
-            if (!user?.isActive || user.deletedAt || !matches)
+            if (!user?.isActive || user.role !== 'USER' || user.deletedAt || !matches)
                 return res.status(401).type('html').send(page('Could not sign in','<p>Check your email and password. Go back to try again.</p>'));
             const code = random();
             await runFinancial(user.id, async ({tx}) => {
                 const current = await tx.user.findUnique({where:{id:user.id},select:{passwordHash:true,email:true}});
                 requireValid(current.passwordHash === user.passwordHash && current.email === email,'Sign in again',401);
-                await tx.agentConnection.create({ data: { userId: user.id, clientId: client.id, clientName: client.name,
+                if(client.unverified || client.verifiedCallback){
+                    const live=await tx.clientReview.findUnique({where:{callback:q.redirect_uri}});
+                    requireValid(!live || (live.status!=='BLOCKED' && live.updated.getTime()===policy?.updated.getTime()),'Access changed. Reconnect.',409);
+                }
+                await tx.agentConnection.create({ data: { verifiedCallback:!!client.verifiedCallback,userId: user.id, clientId: client.id, clientName: client.name,
                     scopes: permissions, codeHash: hash(code), challenge: q.code_challenge, redirectUri: q.redirect_uri,
                     resource, expiresAt: new Date(Date.now()+90000) } });
             });

@@ -7,7 +7,7 @@ import { config } from '../config/config.js';
 const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
 export const sanitizeUser = (user) => ({
-    id: user.id,
+    id: user.id, role: user.role,
     email: user.email,
     firstName: user.firstName,
     lastName: user.lastName,
@@ -16,8 +16,8 @@ export const sanitizeUser = (user) => ({
     avatarUrl: user.avatarUrl || null
 });
 
-export const generateAuthTokens = async (userId) => {
-    const accessToken = jwt.sign({ userId }, config.jwtSecret, { expiresIn: config.jwtAccessExpiration });
+export const generateAuthTokens = async (userId, authVersion) => {
+    const accessToken = jwt.sign({ userId, authVersion }, config.jwtSecret, { jwtid: crypto.randomUUID(), expiresIn: config.jwtAccessExpiration });
     const refreshToken = crypto.randomBytes(40).toString('hex');
     const hashedToken = hashToken(refreshToken);
     const refreshExpiresAt = new Date(Date.now() + config.jwtRefreshExpirationDays * 24 * 60 * 60 * 1000);
@@ -57,7 +57,7 @@ export const register = async (req, res) => {
             }
         });
 
-        const { accessToken, refreshToken } = await generateAuthTokens(user.id);
+        const { accessToken, refreshToken } = await generateAuthTokens(user.id, user.authVersion);
 
         res.status(201).json({ 
             success: true, 
@@ -82,7 +82,7 @@ export const login = async (req, res) => {
             return res.status(401).json({ success: false, error: 'Invalid email or password.' });
         }
 
-        const { accessToken, refreshToken } = await generateAuthTokens(user.id);
+        const { accessToken, refreshToken } = await generateAuthTokens(user.id, user.authVersion);
 
         await prisma.user.update({
             where: { id: user.id },
@@ -204,10 +204,10 @@ export const updatePassword = async (req, res) => {
 
         const hashedPassword = await bcrypt.hash(newPassword, 10);
 
-        await prisma.user.update({
-            where: { id: req.user.userId },
-            data: { passwordHash: hashedPassword }
-        });
+        await prisma.$transaction([
+            prisma.user.update({where:{id:req.user.userId},data:{passwordHash:hashedPassword}}),
+            prisma.adminSession.deleteMany({where:{userId:req.user.userId}})
+        ]);
 
         res.status(200).json({ success: true, message: 'Password updated successfully' });
     } catch (error) {
@@ -216,6 +216,7 @@ export const updatePassword = async (req, res) => {
 };
 
 export const deleteAccount = async (req, res) => {
+    if (req.user.role === "ADMIN") return res.status(403).json({success:false,error:"Admin account is protected"});
     try {
         const { password } = req.body || {};
         if (!password) {
@@ -315,7 +316,7 @@ export const refreshTokenHandler = async (req, res) => {
         const newRefreshToken = crypto.randomBytes(40).toString('hex');
         const newHashedToken = hashToken(newRefreshToken);
         const newRefreshExpiresAt = new Date(Date.now() + config.jwtRefreshExpirationDays * 24 * 60 * 60 * 1000);
-        const newAccessToken = jwt.sign({ userId: tokenRecord.userId }, config.jwtSecret, { expiresIn: config.jwtAccessExpiration });
+        const newAccessToken = jwt.sign({ userId: tokenRecord.userId, authVersion: tokenRecord.user.authVersion }, config.jwtSecret, { jwtid: crypto.randomUUID(), expiresIn: config.jwtAccessExpiration });
 
         await prisma.$transaction([
             prisma.refreshToken.delete({

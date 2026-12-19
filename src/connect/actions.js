@@ -118,7 +118,13 @@ const canonical = v => Array.isArray(v) ? v.map(canonical) :
     v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])) : v;
 const fingerprint = v => hash(JSON.stringify(canonical(v)));
 
+async function requirePosting(tx) {
+    const [control] = await tx.$queryRaw`SELECT paused FROM "ConnectControl" WHERE id=1 FOR SHARE`;
+    requireValid(control?.paused === false,'Connect writes are paused',403);
+}
+
 async function execute(ctx,item,automaticSpend = null) {
+    await requirePosting(ctx.tx);
     const definition = contracts[item.tool];
     requireValid(definition && ctx.connection.scopes.includes(definition.scope),'Permission revoked',403);
     const b = definition.schema.parse(item.payload);
@@ -143,6 +149,7 @@ export async function submit(ctx, tool, input) {
         requireValid(prior.fingerprint === digest,'Request ID already used for different data',409);
         return receipt(prior);
     }
+    await requirePosting(tx);
     // An agent can reconnect after a network failure. Never post the same intent twice,
     // or return a previous grant's data to its replacement.
     const previous = await tx.agentAction.findFirst({where:{requestId,connection:{userId:ctx.userId,clientId:c.clientId}},
